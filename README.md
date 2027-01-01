@@ -1,9 +1,12 @@
 # dsh-vdesk — DSH 的独立虚拟 X 桌面
 
+[![dsh-plugin topic](https://img.shields.io/badge/topic-dsh--plugin-4D6BFE?style=flat-square)](https://github.com/topics/dsh-plugin)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red?style=flat-square)](LICENSE)
+
 给 DeepSeek Harness（DSH）里的 AI 一个**独立的 GUI 工作台**：Xvfb `:99` + openbox + 可选只读 VNC。
 AI 在其中启动窗口、截图、点按、打字、验证；人类自己的 `:0`（鼠标、焦点、剪贴板、窗口）完全不受影响。
 
-> 项目位置：`/home/Black/work/dsh-vdesk`（独立项目，不依赖 DSH 源码、不依赖 CUA 插件）。
+> 项目位置：`<repo>`（独立项目，不依赖 DSH 源码、不依赖 CUA 插件）。
 > 当前状态（2027-01-01 接手时）：已注册进 `~/.dsh/profiles/web` 并**热加载生效**；`:99` 上跑着 Xvfb 1920x1080 + openbox，x11vnc 监听 `127.0.0.1:5999`（view-only）。接手记录与缺陷台账见 `docs/HANDOVER.md`。
 
 ## 目录
@@ -34,7 +37,7 @@ dsh-vdesk/
 |---|---|
 | `/tmp/dsh-vdesk/state.json` | 当前 display、尺寸、xvfb/openbox/x11vnc 的 pid |
 | `/tmp/dsh-vdesk/shots/*.png` | 默认截图输出 |
-| `~/.dsh/profiles/web/package.json` | `dependencies["dsh-vdesk"] = "link:/home/Black/work/dsh-vdesk/bundle"`，`dsh.profile.bundles` 追加 `dsh-vdesk` |
+| `~/.dsh/profiles/web/package.json` | `dependencies["dsh-vdesk"] = "link:<repo>/bundle"`，`dsh.profile.bundles` 追加 `dsh-vdesk` |
 | `~/.dsh/profiles/web/node_modules/dsh-vdesk` | 指向 `bundle/` 的软链（apply.sh 建立） |
 
 ## 架构
@@ -63,19 +66,21 @@ bundle/index.js  ──(execFile node bin/vdesk.mjs …)──▶  bin/vdesk.mjs
 
 ## 安装 / 启用 / 卸载
 
+> 以下命令以仓库根目录为工作目录（`cd <repo>`）。
+
 ```bash
 # 注册 bundle 到 web profile（幂等；会先备份 profile 的 package.json 到 backups/）
-bash /home/Black/work/dsh-vdesk/scripts/apply.sh ~/.dsh/profiles/web
+bash scripts/apply.sh ~/.dsh/profiles/web
 
 # 离线校验组合（不启动服务；应 exit 0 且输出里有 dsh-vdesk 行）
-cd /home/Black/apps/dsh-src
+cd /path/to/dsh-src
 node --import tsx/esm apps/cli/src/bin.ts --profile web --dump-config | grep -n dsh-vdesk
 
 # 热加载：web profile 的 patchReload=live —— 改完 bundle 后 touch 一下用户补丁层即可（见“维护手册”）
 touch ~/.dsh/profiles/web/cordis.patch.yml
 
 # 卸载 bundle（保留 /tmp 运行状态；如需一并停止先跑 vdesk stop）
-bash /home/Black/work/dsh-vdesk/scripts/uninstall.sh ~/.dsh/profiles/web
+bash scripts/uninstall.sh ~/.dsh/profiles/web
 ```
 
 插件在 Plugins 页以独立 bundle 卡片 `dsh-vdesk` 出现（和 `dsh-cua-linux` 是并列的两张卡片，互不依赖）。
@@ -114,15 +119,15 @@ bash /home/Black/work/dsh-vdesk/scripts/uninstall.sh ~/.dsh/profiles/web
 ## CLI 参考（人工/排障用）
 
 ```bash
-node /home/Black/work/dsh-vdesk/bin/vdesk.mjs status
-node /home/Black/work/dsh-vdesk/bin/vdesk.mjs start 1920x1080 --vnc
-node /home/Black/work/dsh-vdesk/bin/vdesk.mjs launch -- xterm
-node /home/Black/work/dsh-vdesk/bin/vdesk.mjs windows
-node /home/Black/work/dsh-vdesk/bin/vdesk.mjs shot [--window 0x…] [--out /path/shot.png]
-node /home/Black/work/dsh-vdesk/bin/vdesk.mjs act '[{"action":"click","x":300,"y":250},{"action":"type","text":"echo hi"},{"action":"key","keys":"Return"}]'
-node /home/Black/work/dsh-vdesk/bin/vdesk.mjs preview [--stop]
-node /home/Black/work/dsh-vdesk/bin/vdesk.mjs view        # 在 :0 上开只读 vncviewer（人类主动看时用）
-node /home/Black/work/dsh-vdesk/bin/vdesk.mjs stop
+node bin/vdesk.mjs status
+node bin/vdesk.mjs start 1920x1080 --vnc
+node bin/vdesk.mjs launch -- xterm
+node bin/vdesk.mjs windows
+node bin/vdesk.mjs shot [--window 0x…] [--out /path/shot.png]
+node bin/vdesk.mjs act '[{"action":"click","x":300,"y":250},{"action":"type","text":"echo hi"},{"action":"key","keys":"Return"}]'
+node bin/vdesk.mjs preview [--stop]
+node bin/vdesk.mjs view        # 在 :0 上开只读 vncviewer（人类主动看时用）
+node bin/vdesk.mjs stop
 ```
 
 环境变量：
@@ -137,10 +142,10 @@ node /home/Black/work/dsh-vdesk/bin/vdesk.mjs stop
 ## 验证清单（改完必须跑）
 
 ```bash
-bash /home/Black/work/dsh-vdesk/scripts/selftest.sh            # 14 项：失败路径 → start → launch → windows → shot → act → 指针断言 → 清理
-bash /home/Black/work/dsh-vdesk/scripts/selftest.sh --stop     # 跑完顺手关停虚拟桌面
-bash /home/Black/work/dsh-vdesk/scripts/regression.sh          # 11 项：stop 不误杀无关进程；会 stop → start --vnc 一次
-bash /home/Black/work/dsh-vdesk/scripts/browser-isolation.sh   # 10 项：Chromium 浏览器默认独立 profile / 回收无窗口实例 / stop 不波及主窗口浏览器
+bash scripts/selftest.sh            # 14 项：失败路径 → start → launch → windows → shot → act → 指针断言 → 清理
+bash scripts/selftest.sh --stop     # 跑完顺手关停虚拟桌面
+bash scripts/regression.sh          # 11 项：stop 不误杀无关进程；会 stop → start --vnc 一次
+bash scripts/browser-isolation.sh   # 10 项：Chromium 浏览器默认独立 profile / 回收无窗口实例 / stop 不波及主窗口浏览器
 ```
 
 `selftest.sh` 会：
@@ -163,7 +168,7 @@ bash /home/Black/work/dsh-vdesk/scripts/browser-isolation.sh   # 10 项：Chromi
 插件加载的额外验证（改了个 bundle 后）：
 
 ```bash
-cd /home/Black/apps/dsh-src
+cd /path/to/dsh-src
 node --import tsx/esm apps/cli/src/bin.ts --profile web --dump-config | grep -n dsh-vdesk   # exit 0 + 出现 dsh-vdesk 行
 ```
 
@@ -218,3 +223,9 @@ node --import tsx/esm apps/cli/src/bin.ts --profile web --dump-config | grep -n 
 | 2027-01-01 | 初始化：`bin/vdesk.mjs`、`bundle/`（8 个工具 + 系统提示 `tool:vdesk`）、`scripts/apply.sh`、`uninstall.sh`、`selftest.sh`；注册进 `~/.dsh/profiles/web` 并热加载生效；`selftest.sh` PASS=9 FAIL=0（start → launch xterm → windows → shot → act → 像素变化 → 人类指针未动） |
 | 2027-01-01 | **接手维护**：修 D1 `stop` 按命令行子串误杀无关进程（实测杀掉执行 stop 的 shell）→ 改 argv 身份判定；修 D2 `launch` 不存在程序抛未处理 error 事件；重写 `selftest.sh`（14 项：失败路径、`:99` 指针断言取代不可靠的 `:0` 前后对比、按 pid 清理 xterm、真实像素差计数）；新增 `scripts/regression.sh`（11 项安全回归）；修 D6 `start` 存活时记录实测尺寸、D7 插件 CLI 路径改为 `VDESK_CLI`/`import.meta.url` 相对解析、D8 `vncPid` 按 display+端口匹配；新增 `docs/HANDOVER.md`；`git init` 接手基线。收尾验证：`selftest.sh` PASS=14 FAIL=0，`regression.sh` PASS=11 FAIL=0，`:99` 恢复运行（Xvfb+openbox+x11vnc） |
 | 2027-01-01 | **浏览器隔离**：实测 `vdesk stop` 不误杀人类主窗口 Edge（8658/9807/14316 均存活，`:99` 的测试浏览器随 Xvfb 退出）；实测 Chromium SingletonLock 跨屏：`:98` 上的 profile 被 `:99` 启动复用、窗口出现在 `:98`；`vdesk_launch` 对 Chromium 系浏览器默认注入 `<state>/browser-profiles/<display>/<browser>` 的独立 `--user-data-dir`（显式给了则尊重），返回 JSON 增 `profile` 字段；`windowclose` 后无窗口残留实例在下次同 profile 启动前回收（注意 Chromium setproctitle 改写 cmdline）；新增 `scripts/browser-isolation.sh`（PASS=10）；`selftest.sh` PASS=14、`regression.sh` PASS=11 复核通过 |
+
+## 许可证
+
+[MITNC-1.1（MIT + No Capture License）](LICENSE) —— 非 OSI 开源，详见 LICENSE。
+
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)

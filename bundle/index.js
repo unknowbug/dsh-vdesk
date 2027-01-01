@@ -2,16 +2,12 @@
 // 不抢人类的鼠标、焦点与剪贴板。所有工具都通过 bin/vdesk.mjs 执行（纯 Node 标准库）。
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const pexec = promisify(execFile)
-// CLI 定位：显式 VDESK_CLI 优先；否则按 bundle 相对位置解析（换目录/换机器都能用）；
-// 最后退回本机默认路径。这样项目搬走后插件不会静默指向旧地址。
-const CLI = process.env.VDESK_CLI || (() => {
-  const local = fileURLToPath(new URL('../bin/vdesk.mjs', import.meta.url))
-  return fs.existsSync(local) ? local : '/home/Black/work/dsh-vdesk/bin/vdesk.mjs'
-})()
+// CLI 定位：显式 VDESK_CLI 优先；否则按 bundle 的相对位置解析 ../bin/vdesk.mjs
+// （Node 默认解析 symlink 到真实路径，所以 node_modules/dsh-vdesk -> bundle 的链接也能定位到仓库内）。
+const CLI = process.env.VDESK_CLI || fileURLToPath(new URL('../bin/vdesk.mjs', import.meta.url))
 
 export const name = 'dsh-vdesk'
 export const inject = ['tools', 'systemPrompt']
