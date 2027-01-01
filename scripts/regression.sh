@@ -3,6 +3,7 @@
 # 会执行一次 stop → 再 start --vnc 恢复运行状态；有其他会话正在用 :99 时请慎跑。
 # Usage: regression.sh
 set -uo pipefail
+export VDESK_BACKEND=x11  # X11-specific regression; force x11 even on a Wayland host
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLI="$PROJECT_DIR/bin/vdesk.mjs"
 VD="${VDESK_DISPLAY:-:99}"
