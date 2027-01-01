@@ -1,0 +1,6 @@
+# 运行时与本地快照，不进版本控制
+backups/
+logs/
+node_modules/
+.venv/
+*.log

@@ -1,0 +1,4 @@
+# dsh-vdesk — 独立虚拟 X 桌面（Xvfb :99）给 AI 做 GUI 操作/测试。
+- insert:
+    - id: dsh-vdesk
+      name: dsh-vdesk
