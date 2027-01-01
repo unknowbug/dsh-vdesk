@@ -5,14 +5,18 @@
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const pexec = promisify(execFile)
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
+const ATSPI_HELPER = path.join(SCRIPT_DIR, 'vdesk_atspi.py')
 const STATE_DIR = process.env.VDESK_STATE_DIR || '/tmp/dsh-vdesk'
 const STATE_FILE = path.join(STATE_DIR, 'wayland-state.json')
 const SHOT_DIR = path.join(STATE_DIR, 'shots')
+const TRACE_DIR = path.join(STATE_DIR, 'trace')
 const RUNTIME_DIR = path.join(STATE_DIR, 'wayland-runtime')
 const SWAY_CONF = path.join(STATE_DIR, 'wayland-sway.conf')
 const SWAY_LOG = path.join(STATE_DIR, 'wayland-sway.log')
@@ -62,6 +66,8 @@ function cleanHostEnv(extra = {}) {
   delete env.WAYLAND_DISPLAY
   delete env.WAYLAND_SOCKET
   delete env.DISPLAY
+  delete env.AT_SPI_BUS_ADDRESS
+  delete env.NO_AT_BRIDGE
   return env
 }
 
@@ -94,6 +100,9 @@ function sessionEnv(st, extra = {}) {
   env[SESSION_MARKER] = st.sessionId
   if (st.busAddress) env.DBUS_SESSION_BUS_ADDRESS = st.busAddress
   else delete env.DBUS_SESSION_BUS_ADDRESS
+  if (st.atspiBusAddress) env.AT_SPI_BUS_ADDRESS = st.atspiBusAddress
+  else delete env.AT_SPI_BUS_ADDRESS
+  delete env.NO_AT_BRIDGE
   env.XDG_SESSION_TYPE = 'wayland'
   // Pin every major toolkit to Wayland; the virtual display has no Xwayland.
   env.GDK_BACKEND = 'wayland'
@@ -276,6 +285,70 @@ async function startBus(st) {
   saveState(st)
 }
 
+// The private session bus runs as unconfined_dbusd_t under SELinux, which cannot
+// execute gnome_atspi_exec_t service binaries. Start the two AT-SPI daemons from
+// this process instead (same unconfined_t domain); they still live inside the
+// private session and are cleaned up by the session marker.
+function serviceExec(file) {
+  try {
+    const text = fs.readFileSync(file, 'utf8')
+    const m = text.match(/^Exec\s*=\s*(\S+)/m)
+    if (!m) return null
+    const p = m[1]
+    try { fs.accessSync(p, fs.constants.X_OK); return p } catch { return null }
+  } catch { return null }
+}
+
+function atspiTools() {
+  const launcher = serviceExec('/usr/share/dbus-1/services/org.a11y.Bus.service') ||
+    ['/usr/libexec/at-spi-bus-launcher', '/usr/lib/at-spi2-core/at-spi-bus-launcher'].find(p => {
+      try { fs.accessSync(p, fs.constants.X_OK); return true } catch { return false }
+    })
+  const registry = serviceExec('/usr/share/dbus-1/accessibility-services/org.a11y.atspi.Registry.service') ||
+    ['/usr/libexec/at-spi2-registryd', '/usr/lib/at-spi2-core/at-spi2-registryd'].find(p => {
+      try { fs.accessSync(p, fs.constants.X_OK); return true } catch { return false }
+    })
+  return launcher && registry ? { launcher, registry } : null
+}
+
+async function startAtspi(st) {
+  const tools = atspiTools()
+  if (!tools) return
+  const atspiDir = path.join(st.runtimeDir, 'at-spi')
+  const findAtspiSocket = () => {
+    for (const name of ['bus_0', 'bus']) { const p = path.join(atspiDir, name); if (isSocket(p)) return p }
+    try { for (const name of fs.readdirSync(atspiDir)) { const p = path.join(atspiDir, name); if (isSocket(p)) return p } } catch { /* not created */ }
+    return null
+  }
+  try {
+    fs.rmSync(atspiDir, { recursive: true, force: true })
+  } catch { /* ignore */ }
+  const spawnDaemon = async (exe, args, env, logName) => {
+    const logFd = fs.openSync(path.join(STATE_DIR, logName), 'w')
+    let child
+    try {
+      child = spawn(exe, args, { detached: true, stdio: ['ignore', logFd, logFd], env })
+      await new Promise((resolve, reject) => { child.once('error', reject); child.once('spawn', resolve) })
+      child.unref()
+    } finally {
+      try { fs.closeSync(logFd) } catch { /* ignore */ }
+    }
+    return child.pid
+  }
+  try {
+    const launcherPid = await spawnDaemon(tools.launcher, ['--launch-immediately'], sessionEnv(st), 'wayland-atspi-launcher.log')
+    st.atspiLauncherPid = launcherPid
+    const up = await waitFor(() => !!findAtspiSocket(), 4000, 100)
+    if (!up) return
+    st.atspiBusAddress = 'unix:path=' + findAtspiSocket()
+    saveState(st)
+    try {
+      await spawnDaemon(tools.registry, [], sessionEnv(st), 'wayland-atspi-registry.log')
+    } catch { /* best effort */ }
+    saveState(st)
+  } catch { /* AT-SPI is optional; OCR fallback remains available */ }
+}
+
 async function startSway(st) {
   writeSwayConfig()
   const logFd = fs.openSync(SWAY_LOG, 'w')
@@ -344,6 +417,24 @@ async function setOutputSize(st, w, h) {
   saveState(st)
 }
 
+async function setOutputScale(st, scale) {
+  const outs = await swayJson(st, 'get_outputs')
+  const out = pickOutput(outs, st)
+  if (!out) throw new Error('sway reported no outputs')
+  const value = String(Number(scale.toFixed(4)))
+  try {
+    await swayCmd(st, 'output ' + out.name + ' scale ' + value)
+  } catch (e) {
+    throw new Error('could not set output scale ' + value + ': ' + e.message)
+  }
+  st.output = out.name
+  st.scale = Number(value)
+  saveState(st)
+}
+
+function getDpi(st) { const n = Number(st && st.dpi); return Number.isFinite(n) && n > 0 ? n : 96 }
+function getScale(st) { const n = Number(st && st.scale); return Number.isFinite(n) && n > 0 ? n : 1 }
+
 async function requireLiveSession() {
   const st = loadState()
   if (!st || !(await sessionAlive(st))) {
@@ -357,6 +448,9 @@ async function cmdStart(args) {
   requireTool('swaymsg', 'e.g. sudo dnf install sway')
   requireTool('dbus-daemon', 'e.g. sudo dnf install dbus-daemon')
   if (args.includes('--vnc')) requireTool('wayvnc', 'optional preview; e.g. sudo dnf install wayvnc')
+  const dpiIdx = args.indexOf('--dpi')
+  const dpiWanted = dpiIdx >= 0 ? Number(args[dpiIdx + 1]) : null
+  if (dpiIdx >= 0 && (!Number.isFinite(dpiWanted) || dpiWanted <= 0)) throw new Error('--dpi must be a positive number')
 
   let st = loadState()
   if (st && await sessionAlive(st)) {
@@ -366,9 +460,17 @@ async function cmdStart(args) {
       console.log('vdesk note: wayland output already running at ' + cur.w + 'x' + cur.h + '; size ' + req + ' ignored (stop then start to resize)')
     }
     if (cur) { st.width = cur.w; st.height = cur.h }
+    if (dpiWanted) {
+      st.dpi = dpiWanted
+      st.scale = Number((dpiWanted / 96).toFixed(4))
+      await setOutputScale(st, st.scale)
+    } else if (!st.dpi) {
+      st.dpi = 96
+      st.scale = 1
+    }
     saveState(st)
     if (args.includes('--vnc')) await startPreview(st)
-    console.log('vdesk ready: wayland ' + st.waylandDisplay + ' ' + st.width + 'x' + st.height + ' (sway pid ' + st.swayPid + ', headless wlroots)')
+    console.log('vdesk ready: wayland ' + st.waylandDisplay + ' ' + st.width + 'x' + st.height + ' dpi ' + getDpi(st) + ' (sway pid ' + st.swayPid + ', headless wlroots)')
     return
   }
 
@@ -392,6 +494,8 @@ async function cmdStart(args) {
     seatName: 'seat0',
     width: w,
     height: h,
+    dpi: dpiWanted || 96,
+    scale: Number(((dpiWanted || 96) / 96).toFixed(4)),
     startedAt: new Date().toISOString(),
   }
   fs.mkdirSync(st.swayConfigHome, { recursive: true })
@@ -401,7 +505,9 @@ async function cmdStart(args) {
   try {
     await startBus(st)
     await startSway(st)
+    await startAtspi(st)
     await setOutputSize(st, w, h)
+    if (dpiWanted) await setOutputScale(st, st.scale)
     const seats = await swayJson(st, 'get_seats')
     if (Array.isArray(seats) && seats[0] && seats[0].name) st.seatName = seats[0].name
     saveState(st)
@@ -410,13 +516,18 @@ async function cmdStart(args) {
     await stopSession(st)
     throw e
   }
-  console.log('vdesk ready: wayland ' + st.waylandDisplay + ' ' + st.width + 'x' + st.height + ' (sway pid ' + st.swayPid + ', headless wlroots)')
+  console.log('vdesk ready: wayland ' + st.waylandDisplay + ' ' + st.width + 'x' + st.height + ' dpi ' + getDpi(st) + ' (sway pid ' + st.swayPid + ', headless wlroots)')
 }
 
 async function cmdStatus() {
   const st = loadState()
   const alive = st ? await sessionAlive(st) : false
-  const info = { backend: 'wayland', display: st ? st.waylandDisplay : null, waylandDisplay: st ? st.waylandDisplay : null, alive, size: null, sway: null, vnc: null, runtimeDir: st ? st.runtimeDir : RUNTIME_DIR }
+  const info = {
+    backend: 'wayland', display: st ? st.waylandDisplay : null, waylandDisplay: st ? st.waylandDisplay : null,
+    alive, size: null, dpi: getDpi(st), xftDpi: null, scale: getScale(st),
+    xvfb: null, openbox: null, sway: null, vnc: null, wine: null,
+    atspi: !!(st && st.atspiBusAddress), runtimeDir: st ? st.runtimeDir : RUNTIME_DIR,
+  }
   if (alive) {
     info.sway = st.swayPid
     try { const cur = await currentSize(st); if (cur) info.size = cur.w + 'x' + cur.h } catch { /* logout of a dying sway */ }
@@ -466,9 +577,18 @@ async function cmdLaunch(args) {
   const st = await requireLiveSession()
   const sep = args.indexOf('--')
   const argv = args.slice(sep >= 0 ? sep + 1 : 0)
-  if (argv.length === 0) throw new Error('usage: vdesk launch -- <program> [args...]')
-  const cwdIdx = args.indexOf('--cwd')
-  const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : undefined
+  const optPart = sep >= 0 ? args.slice(0, sep) : []
+  if (argv.length === 0) throw new Error('usage: vdesk launch [--cwd DIR] [--env K=V]... -- <program> [args...]')
+  const cwdIdx = optPart.indexOf('--cwd')
+  const cwd = cwdIdx >= 0 ? optPart[cwdIdx + 1] : undefined
+  const envExtra = {}
+  for (let i = 0; i < optPart.length; i++) {
+    if (optPart[i] === '--env' && optPart[i + 1]) {
+      const kv = optPart[i + 1]
+      const eq = kv.indexOf('=')
+      if (eq > 0) envExtra[kv.slice(0, eq)] = kv.slice(eq + 1)
+    }
+  }
   const outArgv = argv.slice()
   let injectedProfile = null
 
@@ -488,24 +608,101 @@ async function cmdLaunch(args) {
     }
   }
 
-  const env = sessionEnv(st)
+  const env = sessionEnv(st, envExtra)
   const child = spawn(outArgv[0], outArgv.slice(1), { detached: true, stdio: 'ignore', env, cwd })
   await new Promise((resolve, reject) => {
     child.once('error', reject)
     child.once('spawn', resolve)
   })
   child.unref()
-  console.log(JSON.stringify({ pid: child.pid, argv: outArgv, display: st.waylandDisplay, backend: 'wayland', profile: injectedProfile }))
+  console.log(JSON.stringify({ pid: child.pid, argv: outArgv, display: st.waylandDisplay, backend: 'wayland', profile: injectedProfile, ...(Object.keys(envExtra).length ? { env: envExtra } : {}) }))
 }
 
-function walkWindows(tree, fallbackDesktop = 0) {
+function num(v, d) { const n = Number(v); return Number.isFinite(n) ? n : d }
+function flagValue(args, name) { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined }
+function hasFlag(args, name) { return args.includes(name) }
+function fd(s, names) { for (const n of names) if (s[n] !== undefined) return s[n]; return undefined }
+function toInt(v) { return typeof v === 'string' ? parseInt(v, 0) : v }
+function round(v) { return Math.round(v) }
+function parseIdNumber(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v
+  const s = String(v).trim()
+  if (/^0x[0-9a-f]+$/i.test(s)) return parseInt(s, 16)
+  if (/^\d+$/.test(s)) return Number(s)
+  return null
+}
+function sameWindow(idA, idB) {
+  const a = parseIdNumber(idA), b = parseIdNumber(idB)
+  if (a !== null && b !== null) return a === b
+  return String(idA) === String(idB)
+}
+function selectorFromInput(sel) {
+  if (sel === undefined || sel === null) return null
+  if (typeof sel === 'object') return sel
+  const s = String(sel).trim()
+  if (!s) return null
+  if (s === 'focused' || s === 'active') return { focused: true }
+  if (/^0x[0-9a-f]+$/i.test(s) || /^\d+$/.test(s)) return { id: s }
+  const pid = s.match(/^pid:(\d+)$/)
+  if (pid) return { pid: Number(pid[1]) }
+  const title = s.match(/^title:(.*)$/s)
+  if (title) return { title: title[1] }
+  if (s.startsWith('{')) return JSON.parse(s)
+  return { title: s }
+}
+function parseCrop(v) {
+  let parts
+  if (Array.isArray(v)) parts = v.map(Number)
+  else if (typeof v === 'string' && v.trim().startsWith('[')) parts = JSON.parse(v).map(Number)
+  else if (typeof v === 'string') parts = v.split(',').map(Number)
+  else if (v && typeof v === 'object') return { x: num(v.x, 0), y: num(v.y, 0), w: num(v.w, 0), h: num(v.h, 0) }
+  if (!parts || parts.length !== 4 || parts.some(n => !Number.isFinite(n))) throw new Error('crop must be x,y,w,h')
+  return { x: parts[0], y: parts[1], w: parts[2], h: parts[3] }
+}
+function intersectRect(r, b) {
+  const x = Math.max(r.x, b.x), y = Math.max(r.y, b.y)
+  const x2 = Math.min(r.x + r.w, b.x + b.w), y2 = Math.min(r.y + r.h, b.y + b.h)
+  if (x2 <= x || y2 <= y) throw new Error('rect is outside the display: ' + JSON.stringify(r))
+  return { x, y, w: x2 - x, h: y2 - y }
+}
+function regexOf(v) { try { return new RegExp(String(v), 'i') } catch { throw new Error('invalid regex: ' + v) } }
+function pickNumber(s, names) { return fd(s, names) }
+function resolvePointFrom(s, keys, win, coord, scale) {
+  const wx = pickNumber(s, keys.wx), wy = pickNumber(s, keys.wy)
+  const cx = pickNumber(s, keys.cx), cy = pickNumber(s, keys.cy)
+  const x = pickNumber(s, keys.x), y = pickNumber(s, keys.y)
+  if (wx !== undefined || wy !== undefined) {
+    if (!win) throw new Error('window-relative coords (wx/wy) need a window selector')
+    if (wx === undefined || wy === undefined) throw new Error('wx and wy must both be given')
+    return { x: round(win.x + num(wx, 0)), y: round(win.y + num(wy, 0)), space: 'window' }
+  }
+  if (cx !== undefined || cy !== undefined) {
+    if (!win) throw new Error('window fraction coords (cx/cy) need a window selector')
+    if (cx === undefined || cy === undefined) throw new Error('cx and cy must both be given')
+    return { x: round(win.x + win.w * num(cx, 0)), y: round(win.y + win.h * num(cy, 0)), space: 'fraction' }
+  }
+  if (x === undefined && y === undefined) return null
+  if (x === undefined || y === undefined) throw new Error('x and y must both be given')
+  if (coord === 'window') {
+    if (!win) throw new Error('coord=window needs a window selector')
+    return { x: round(win.x + num(x, 0)), y: round(win.y + num(y, 0)), space: 'window' }
+  }
+  if (coord === 'logical') return { x: round(num(x, 0) * scale), y: round(num(y, 0) * scale), space: 'logical' }
+  return { x: round(num(x, 0)), y: round(num(y, 0)), space: 'root' }
+}
+const POINT_KEYS = { wx: ['wx'], wy: ['wy'], cx: ['cx'], cy: ['cy'], x: ['x'], y: ['y'] }
+const FROM_KEYS = { wx: ['fromWx'], wy: ['fromWy'], cx: ['fromCx'], cy: ['fromCy'], x: ['fromX', 'x1'], y: ['fromY', 'y1'] }
+const TO_KEYS = { wx: ['toWx'], wy: ['toWy'], cx: ['toCx'], cy: ['toCy'], x: ['toX', 'x2'], y: ['toY', 'y2'] }
+
+function walkWindows(tree, scale = 1) {
+  const sx = Number(scale) > 0 ? Number(scale) : 1
   const out = []
   function visit(node, desktop) {
     if (!node) return
     let d = desktop
     if (node.type === 'workspace') {
       const n = Number(node.name)
-      d = Number.isFinite(n) ? n : fallbackDesktop
+      d = Number.isFinite(n) ? n : desktop
     }
     if ((node.type === 'con' || node.type === 'floating_con') && (node.app_id !== undefined || node.pid)) {
       const r = node.rect || {}
@@ -513,48 +710,259 @@ function walkWindows(tree, fallbackDesktop = 0) {
         id: node.id,
         desktop: d,
         pid: node.pid ?? null,
-        x: r.x ?? 0, y: r.y ?? 0, w: r.width ?? 0, h: r.height ?? 0,
+        x: round((r.x ?? 0) * sx), y: round((r.y ?? 0) * sx),
+        w: round((r.width ?? 0) * sx), h: round((r.height ?? 0) * sx),
         title: node.name || '',
         app_id: node.app_id || '',
         focused: !!node.focused,
         type: node.type,
+        overrideRedirect: false,
       })
     }
     for (const c of node.nodes || []) visit(c, d)
     for (const c of node.floating_nodes || []) visit(c, d)
   }
-  visit(tree, fallbackDesktop)
+  visit(tree, 0)
   return out
+}
+
+async function listWindows(st) {
+  const tree = await swayJson(st, 'get_tree')
+  return walkWindows(tree, getScale(st))
+}
+
+async function findWindow(st, sel, wins) {
+  const q = selectorFromInput(sel)
+  if (!q) throw new Error('no window selector (use an id, a title regex, pid:N, or focused)')
+  const list = wins || await listWindows(st)
+  let w
+  if (q.focused) {
+    w = list.find(x => x.focused)
+  } else if (q.id !== undefined) {
+    w = list.find(x => sameWindow(x.id, q.id))
+  } else if (q.pid !== undefined) {
+    w = list.find(x => Number(x.pid) === Number(q.pid))
+  } else if (q.title !== undefined || q.regex !== undefined) {
+    const src = q.title !== undefined ? q.title : q.regex
+    let re
+    try { re = new RegExp(src, 'i') } catch { throw new Error('invalid window title regex: ' + src) }
+    w = list.find(x => re.test(x.title))
+  } else {
+    throw new Error('unsupported window selector: ' + JSON.stringify(q))
+  }
+  if (!w) throw new Error('window not found: ' + (typeof sel === 'string' ? sel : JSON.stringify(sel)))
+  return w
 }
 
 async function cmdWindows() {
   const st = await requireLiveSession()
-  const tree = await swayJson(st, 'get_tree')
-  console.log(JSON.stringify(walkWindows(tree), null, 2))
+  console.log(JSON.stringify(await listWindows(st), null, 2))
 }
 
-function num(v, d) { const n = Number(v); return Number.isFinite(n) ? n : d }
+function runHost(cmd, args, opts = {}) {
+  return run(cmd, args, process.env, opts)
+}
+
+async function rootScreenshot(st, out) {
+  requireTool('grim', 'e.g. sudo dnf install grim')
+  fs.mkdirSync(path.dirname(out), { recursive: true })
+  const args = []
+  if (st.output) args.push('-o', st.output)
+  args.push(out)
+  const r = await run('grim', args, sessionEnv(st), { timeout: 30000 })
+  if (!r.ok) throw new Error('grim failed: ' + r.error)
+  return out
+}
+
+async function captureShot(st, { windowSel, crop, out }) {
+  const bounds = await currentSize(st)
+  if (!bounds) throw new Error('Wayland output is not available')
+  let win = null, rect = null
+  if (windowSel !== undefined && windowSel !== null) {
+    win = await findWindow(st, windowSel)
+    rect = { x: win.x, y: win.y, w: win.w, h: win.h }
+  }
+  if (crop !== undefined && crop !== null) {
+    if (win) throw new Error('use either window or crop, not both')
+    rect = crop
+  }
+  let meta
+  if (!rect) {
+    await rootScreenshot(st, out)
+    meta = { x: 0, y: 0, w: bounds.w, h: bounds.h }
+  } else {
+    const r = intersectRect(rect, { x: 0, y: 0, w: bounds.w, h: bounds.h })
+    fs.mkdirSync(path.dirname(out), { recursive: true })
+    const tmp = path.join(os.tmpdir(), 'vdesk-shot-' + process.pid + '-' + Date.now() + '.png')
+    await rootScreenshot(st, tmp)
+    const cr = await runHost('convert', [tmp, '-crop', r.w + 'x' + r.h + '+' + r.x + '+' + r.y, '+repage', out], { timeout: 30000 })
+    try { fs.rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    if (!cr.ok) throw new Error('crop failed: ' + (cr.stderr || cr.error || 'convert failed'))
+    meta = r
+  }
+  const dpi = getDpi(st)
+  const scale = getScale(st)
+  return {
+    path: path.resolve(out), x: meta.x, y: meta.y, w: meta.w, h: meta.h,
+    display: st.waylandDisplay, waylandDisplay: st.waylandDisplay, backend: 'wayland',
+    dpi, scale: Number(scale.toFixed(4)),
+    window: win ? { id: win.id, title: win.title } : null,
+    source: 'root',
+  }
+}
 
 async function cmdShot(args) {
   const st = await requireLiveSession()
-  requireTool('grim', 'e.g. sudo dnf install grim')
-  const wi = args.indexOf('--window'); const windowId = wi >= 0 ? args[wi + 1] : null
-  const oi = args.indexOf('--out'); const out = oi >= 0 ? args[oi + 1] : path.join(SHOT_DIR, 'shot-' + Date.now() + '.png')
-  fs.mkdirSync(path.dirname(out), { recursive: true })
-  const grimArgs = []
-  if (windowId !== null) {
-    const tree = await swayJson(st, 'get_tree')
-    const win = walkWindows(tree).find(w => String(w.id) === String(windowId))
-    if (!win) throw new Error('window not found: ' + windowId)
-    // Wayland has no per-window capture here: crop the workspace at the window's rectangle.
-    grimArgs.push('-g', win.x + ',' + win.y + ' ' + win.w + 'x' + win.h)
-  } else if (st.output) {
-    grimArgs.push('-o', st.output)
+  const windowSel = flagValue(args, '--window')
+  const cropArg = flagValue(args, '--crop')
+  const json = hasFlag(args, '--json')
+  const oi = args.indexOf('--out')
+  const out = oi >= 0 ? args[oi + 1] : path.join(SHOT_DIR, 'shot-' + Date.now() + '.png')
+  const meta = await captureShot(st, { windowSel, crop: cropArg !== undefined ? parseCrop(cropArg) : null, out })
+  console.log(json ? JSON.stringify(meta, null, 2) : meta.path)
+}
+
+async function normalizePng(src, dst) {
+  const r = await runHost('convert', [src, '-alpha', 'off', '-type', 'TrueColor', '-depth', '8', 'PNG24:' + dst], { timeout: 30000 })
+  if (!r.ok) throw new Error('convert failed: ' + (r.stderr || r.error))
+}
+
+async function identifySize(file) {
+  const r = await runHost('identify', ['-format', '%w %h', file], { timeout: 20000 })
+  if (!r.ok) throw new Error('identify failed: ' + (r.stderr || r.error))
+  const [w, h] = r.stdout.trim().split(/\s+/).map(Number)
+  return { w, h }
+}
+
+async function imageDiff(before, after, threshold = 0) {
+  for (const f of [before, after]) if (!fs.existsSync(f)) throw new Error('image not found: ' + f)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vdesk-diff-'))
+  try {
+    const a = path.join(dir, 'a.png'), b = path.join(dir, 'b.png')
+    await normalizePng(before, a)
+    await normalizePng(after, b)
+    const s1 = await identifySize(a), s2 = await identifySize(b)
+    if (s1.w !== s2.w || s1.h !== s2.h) throw new Error('image sizes differ: ' + s1.w + 'x' + s1.h + ' vs ' + s2.w + 'x' + s2.h)
+    const T = String(num(threshold, 0))
+    const cnt = await runHost('convert', [a, b, '-compose', 'difference', '-composite', '-colorspace', 'gray', '-threshold', T, '-format', '%[fx:round(mean*w*h)]', 'info:'], { timeout: 30000 })
+    if (!cnt.ok) throw new Error('convert failed: ' + (cnt.stderr || cnt.error))
+    const pixels = Number(cnt.stdout.trim())
+    let bbox = null
+    if (pixels > 0) {
+      const bb = await runHost('convert', [a, b, '-compose', 'difference', '-composite', '-colorspace', 'gray', '-threshold', T, '-trim', '-format', '%wx%h%O', 'info:'], { timeout: 30000 })
+      const m = bb.ok ? bb.stdout.trim().match(/^(\d+)x(\d+)([+-]\d+)([+-]\d+)$/) : null
+      if (m) bbox = { x: Number(m[3]), y: Number(m[4]), w: Number(m[1]), h: Number(m[2]) }
+    }
+    const total = s1.w * s1.h
+    return { changed: pixels > 0, pixels, total, ratio: total ? pixels / total : 0, bbox, threshold: num(threshold, 0) }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
-  grimArgs.push(out)
-  const r = await run('grim', grimArgs, sessionEnv(st), { timeout: 30000 })
-  if (!r.ok) throw new Error('grim failed: ' + r.error)
-  console.log(out)
+}
+
+async function cmdDiff(args) {
+  const before = flagValue(args, '--before')
+  const after = flagValue(args, '--after')
+  const threshold = flagValue(args, '--threshold')
+  if (!before || !after) throw new Error('usage: vdesk diff --before A.png --after B.png [--threshold 0.02]')
+  const d = await imageDiff(before, after, threshold === undefined ? 0 : Number(threshold))
+  console.log(JSON.stringify({ ok: true, before, after, ...d }, null, 2))
+}
+
+async function waitCondition(st, cond) {
+  if (!cond || typeof cond !== 'object' || Array.isArray(cond)) throw new Error('wait condition must be a JSON object')
+  const timeoutMs = num(cond.timeoutMs, 8000)
+  const intervalMs = num(cond.intervalMs, 150)
+  const start = Date.now()
+  const deadline = start + timeoutMs
+  let titleWatch = null, pixelWatch = null
+  const cleanup = () => { if (pixelWatch) { try { fs.rmSync(pixelWatch.dir, { recursive: true, force: true }) } catch { /* ignore */ } pixelWatch = null } }
+
+  if (cond.titleChange !== undefined) {
+    const tc = cond.titleChange
+    const sel = (tc && typeof tc === 'object' && tc.window !== undefined) ? tc.window : tc
+    if (!sel) throw new Error('titleChange needs a window selector')
+    const w = await findWindow(st, sel)
+    titleWatch = { id: w.id, baseline: w.title, last: w.title }
+  }
+
+  if (cond.pixelChange !== undefined) {
+    const pc = cond.pixelChange === true ? {} : cond.pixelChange
+    const bounds = await currentSize(st)
+    if (!bounds) throw new Error('Wayland output is not available')
+    let rect = null
+    if (pc && (pc.x !== undefined || pc.y !== undefined || pc.w !== undefined || pc.h !== undefined)) {
+      rect = intersectRect({ x: num(pc.x, 0), y: num(pc.y, 0), w: num(pc.w, bounds.w), h: num(pc.h, bounds.h) }, { x: 0, y: 0, w: bounds.w, h: bounds.h })
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vdesk-wait-'))
+    const base = path.join(dir, 'base.png')
+    await captureShot(st, { crop: rect, out: base })
+    pixelWatch = { dir, base, rect, threshold: num(pc && pc.threshold, 0), last: null }
+  }
+
+  const check = async () => {
+    if (cond.window !== undefined) {
+      const re = regexOf(cond.window)
+      const wins = await listWindows(st)
+      if (!wins.some(w => re.test(w.title))) return false
+    }
+    if (cond.windowGone !== undefined) {
+      const re = regexOf(cond.windowGone)
+      const wins = await listWindows(st)
+      if (wins.some(w => re.test(w.title))) return false
+    }
+    if (cond.windowId !== undefined) {
+      const wins = await listWindows(st)
+      if (!wins.some(w => sameWindow(w.id, cond.windowId))) return false
+    }
+    if (cond.windowIdGone !== undefined) {
+      const wins = await listWindows(st)
+      if (wins.some(w => sameWindow(w.id, cond.windowIdGone))) return false
+    }
+    if (titleWatch) {
+      let w = null
+      try { w = (await listWindows(st)).find(x => sameWindow(x.id, titleWatch.id)) || null } catch { /* ignore */ }
+      if (!w) return false
+      titleWatch.last = w.title
+      if (w.title === titleWatch.baseline) return false
+    }
+    if (pixelWatch) {
+      const cur = path.join(pixelWatch.dir, 'cur.png')
+      await captureShot(st, { crop: pixelWatch.rect, out: cur })
+      const d = await imageDiff(pixelWatch.base, cur, 0)
+      pixelWatch.last = d
+      if (!d.changed) return false
+      if (pixelWatch.threshold > 0 && d.ratio < pixelWatch.threshold) return false
+    }
+    return true
+  }
+
+  try {
+    while (true) {
+      if (await check()) {
+        const detail = {}
+        if (titleWatch) detail.title = { from: titleWatch.baseline, to: titleWatch.last }
+        if (pixelWatch) detail.diff = pixelWatch.last
+        return { ok: true, waitedMs: Date.now() - start, condition: cond, ...detail }
+      }
+      if (Date.now() >= deadline) {
+        const detail = {}
+        if (titleWatch) detail.title = { from: titleWatch.baseline, to: titleWatch.last }
+        if (pixelWatch) detail.diff = pixelWatch.last
+        return { ok: false, timedOut: true, waitedMs: Date.now() - start, condition: cond, ...detail }
+      }
+      await sleep(Math.min(intervalMs, Math.max(10, deadline - Date.now())))
+    }
+  } finally {
+    cleanup()
+  }
+}
+
+async function cmdWait(args) {
+  const payload = JSON.parse(args.join(' '))
+  const st = await requireLiveSession()
+  const r = await waitCondition(st, payload)
+  console.log(JSON.stringify(r, null, 2))
 }
 
 function normalizeMod(m) {
@@ -604,24 +1012,77 @@ async function buttonClick(st, b, count = 1, delay = 80) {
   }
 }
 
+function logicalPoint(st, p) {
+  const s = getScale(st)
+  return { x: Math.round(p.x / s), y: Math.round(p.y / s) }
+}
+async function cursorMovePhysical(st, p) {
+  const q = logicalPoint(st, p)
+  await cursorCmd(st, ['set', String(q.x), String(q.y)])
+}
+async function wtypeKeys(st, keys, timeout = 30000) {
+  requireTool('wtype', 'e.g. sudo dnf install wtype')
+  const r = await run('wtype', wtypeKeyArgs(keys), sessionEnv(st), { timeout })
+  if (!r.ok) throw new Error('wtype failed: ' + r.error)
+}
+async function swayFocusId(st, id) {
+  return swayCmd(st, '[con_id=' + String(id) + '] focus')
+}
+async function swayKillId(st, id) {
+  return swayCmd(st, '[con_id=' + String(id) + '] kill')
+}
+
 async function cmdAct(args) {
   const st = await requireLiveSession()
-  let steps
-  if (args[0] === '--json') steps = JSON.parse(args[1])
-  else steps = JSON.parse(args.join(' '))
+  let traceFlag = null
+  const rest = []
+  for (const a of args) {
+    if (a === '--trace') traceFlag = true
+    else if (a === '--no-trace') traceFlag = false
+    else rest.push(a)
+  }
+  let payload
+  if (rest[0] === '--json') payload = JSON.parse(rest[1])
+  else payload = JSON.parse(rest.join(' '))
+  if (payload === null || typeof payload !== 'object') throw new Error('act payload must be a JSON array or object')
+  const payloadObj = Array.isArray(payload) ? {} : payload
+  const steps = Array.isArray(payload) ? payload : payload.steps
   if (!Array.isArray(steps)) throw new Error('steps must be a JSON array')
+  const trace = traceFlag !== null ? traceFlag : payloadObj.trace !== false
+  const coord = payloadObj.coord || 'root'
+  if (!['root', 'window', 'logical'].includes(coord)) throw new Error('coord must be root, window or logical')
+  const baseWin = payloadObj.window !== undefined && payloadObj.window !== null ? await findWindow(st, payloadObj.window) : null
+  const scale = getScale(st)
   const done = []
+  const startedAt = new Date().toISOString()
+  let traceDir = null
+  if (trace) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    traceDir = path.join(TRACE_DIR, stamp)
+    fs.mkdirSync(traceDir, { recursive: true })
+    try { await rootScreenshot(st, path.join(traceDir, 'before.png')) } catch { /* display may be down */ }
+  }
+
   for (const s of steps) {
     const a = s.action
-    let r
+    let r, extra = {}
     try {
+      const ctx = { win: baseWin, coord, scale }
+      if (s.window !== undefined && s.window !== null) ctx.win = await findWindow(st, s.window)
+
       if (a === 'move') {
-        await cursorCmd(st, ['set', String(num(s.x, 0)), String(num(s.y, 0))])
+        const p = resolvePointFrom(s, POINT_KEYS, ctx.win, coord, scale) || { x: 0, y: 0 }
+        await cursorMovePhysical(st, p)
         r = { ok: true }
+        extra.at = [p.x, p.y]
       } else if (a === 'click' || a === 'dblclick' || a === 'rightclick') {
-        if (s.x !== undefined && s.y !== undefined) await cursorCmd(st, ['set', String(num(s.x, 0)), String(num(s.y, 0))])
         const button = a === 'rightclick' ? 3 : num(s.button, 1)
         const count = a === 'dblclick' ? 2 : num(s.count, 1)
+        const p = resolvePointFrom(s, POINT_KEYS, ctx.win, coord, scale)
+        if (p) {
+          await cursorMovePhysical(st, p)
+          extra.at = [p.x, p.y]
+        }
         await buttonClick(st, button, count, num(s.delay, 80))
         r = { ok: true }
       } else if (a === 'type') {
@@ -633,32 +1094,33 @@ async function cmdAct(args) {
         }
         r = { ok: true }
       } else if (a === 'key') {
-        requireTool('wtype', 'e.g. sudo dnf install wtype')
-        const wr = await run('wtype', wtypeKeyArgs(s.keys ?? s.key), sessionEnv(st), { timeout: 30000 })
-        if (!wr.ok) throw new Error('wtype failed: ' + wr.error)
+        const keys = Array.isArray(s.keys) ? s.keys : String(s.keys ?? s.key ?? '').split(/\s+/).filter(Boolean)
+        await wtypeKeys(st, keys)
         r = { ok: true }
       } else if (a === 'drag') {
         const button = num(s.button, 1)
-        const fx = num(s.fromX ?? s.x1, 0), fy = num(s.fromY ?? s.y1, 0)
-        const tx = num(s.toX ?? s.x2, 0), ty = num(s.toY ?? s.y2, 0)
-        await cursorCmd(st, ['set', String(Math.round(fx)), String(Math.round(fy))])
+        const from = resolvePointFrom(s, FROM_KEYS, ctx.win, coord, scale) || { x: 0, y: 0 }
+        const to = resolvePointFrom(s, TO_KEYS, ctx.win, coord, scale) || { x: 0, y: 0 }
+        await cursorMovePhysical(st, from)
         await buttonDown(st, button)
         try {
           const N = 5
           for (let i = 1; i <= N; i++) {
             await sleep(25)
-            const x = Math.round(fx + (tx - fx) * i / N)
-            const y = Math.round(fy + (ty - fy) * i / N)
-            await cursorCmd(st, ['set', String(x), String(y)])
+            const p = { x: Math.round(from.x + (to.x - from.x) * i / N), y: Math.round(from.y + (to.y - from.y) * i / N) }
+            await cursorMovePhysical(st, p)
           }
         } finally {
           await sleep(30)
           await buttonUp(st, button)
         }
         r = { ok: true }
+        extra.at = [from.x, from.y]; extra.to = [to.x, to.y]
       } else if (a === 'scroll') {
         const b = s.direction === 'up' ? 4 : 5
         const n = num(s.amount, 3)
+        const p = resolvePointFrom(s, POINT_KEYS, ctx.win, coord, scale)
+        if (p) { await cursorMovePhysical(st, p); extra.at = [p.x, p.y] }
         for (let i = 0; i < n; i++) {
           await buttonDown(st, b)
           await buttonUp(st, b)
@@ -666,25 +1128,335 @@ async function cmdAct(args) {
         }
         r = { ok: true }
       } else if (a === 'sleep') {
-        await sleep(num(s.ms, 300))
+        await sleep(num(s.ms, 300)); r = { ok: true }
+      } else if (a === 'focus' || a === 'windowclose') {
+        let wid = s.windowId ?? s.id
+        if (wid === undefined && ctx.win) wid = ctx.win.id
+        if (wid === undefined && s.window !== undefined) wid = (await findWindow(st, s.window)).id
+        if (wid === undefined) throw new Error(a + ' needs windowId/window')
+        const target = await findWindow(st, { id: wid })
+        if (a === 'focus') await swayFocusId(st, target.id)
+        else await swayKillId(st, target.id)
         r = { ok: true }
-      } else if (a === 'focus') {
-        await swayCmd(st, '[con_id=' + String(s.windowId ?? s.id) + '] focus')
-        r = { ok: true }
-      } else if (a === 'windowclose') {
-        await swayCmd(st, '[con_id=' + String(s.windowId ?? s.id) + '] kill')
+      } else if (a === 'paste') {
+        const pr = await pasteText(st, String(s.text ?? ''), { enter: !!s.enter, delay: num(s.delay, 50) })
+        if (!pr.ok) throw new Error('paste failed: ' + (pr.error || pr.stderr || ''))
         r = { ok: true }
       } else {
         throw new Error('unknown action: ' + a)
       }
     } catch (e) {
-      r = { ok: false, error: String(e.message || e).slice(0, 300) }
+      r = { ok: false, error: String(e && e.message ? e.message : e).slice(0, 300) }
     }
-    done.push({ action: a, ok: r.ok, ...(r.ok ? {} : { error: r.error }) })
-    if (!r.ok) break
+
+    if (!r.ok) {
+      done.push({ action: a, ok: false, ...extra, error: String(r.error || '').trim().slice(0, 300) })
+      break
+    }
+    if (s.waitFor) {
+      const wr = await waitCondition(st, s.waitFor)
+      if (!wr.ok) {
+        done.push({ action: a, ok: false, ...extra, error: 'waitFor timed out' })
+        break
+      }
+      extra.wait = { waitedMs: wr.waitedMs }
+    }
+    done.push({ action: a, ok: true, ...extra })
     await sleep(num(s.afterMs, 60))
   }
-  console.log(JSON.stringify({ display: st.waylandDisplay, backend: 'wayland', steps: done }, null, 2))
+
+  if (traceDir) {
+    try { await rootScreenshot(st, path.join(traceDir, 'after.png')) } catch { /* display may be down */ }
+    fs.writeFileSync(path.join(traceDir, 'steps.json'), JSON.stringify({
+      startedAt, finishedAt: new Date().toISOString(),
+      backend: 'wayland', display: st.waylandDisplay, coord,
+      window: baseWin ? { id: baseWin.id, title: baseWin.title } : null,
+      steps, results: done,
+    }, null, 2))
+  }
+  console.log(JSON.stringify({ backend: 'wayland', display: st.waylandDisplay, steps: done, ...(traceDir ? { trace: traceDir } : {}) }, null, 2))
+}
+
+async function wlCopySet(st, text) {
+  requireTool('wl-copy', 'e.g. sudo dnf install wl-clipboard')
+  return new Promise((resolve, reject) => {
+    const p = spawn('wl-copy', [], { env: sessionEnv(st), stdio: ['pipe', 'ignore', 'ignore'], detached: true })
+    let settled = false
+    const finish = (fn, v) => { if (!settled) { settled = true; fn(v) } }
+    p.on('error', reject)
+    p.on('exit', code => { if (code) finish(reject, new Error('wl-copy failed: exit ' + code)) })
+    p.stdin.end(text)
+    p.unref()
+    setTimeout(() => finish(resolve), 250)
+  })
+}
+async function pasteText(st, text, opts = {}) {
+  await wlCopySet(st, text)
+  await sleep(num(opts.delay, 80))
+  let r = await run('wtype', wtypeKeyArgs(['ctrl+v']), sessionEnv(st), { timeout: 20000 })
+  if (r.ok && opts.enter) r = await run('wtype', wtypeKeyArgs(['Return']), sessionEnv(st), { timeout: 20000 })
+  return r
+}
+async function cmdPaste(args) {
+  const st = await requireLiveSession()
+  const windowSel = flagValue(args, '--window')
+  const delay = flagValue(args, '--delay')
+  const textOpt = flagValue(args, '--text')
+  const enter = hasFlag(args, '--enter')
+  let text = textOpt
+  if (text === undefined) {
+    const skip = new Set(['--window', '--delay', '--text'])
+    const rest = []
+    for (let i = 0; i < args.length; i++) {
+      if (skip.has(args[i])) { i++; continue }
+      if (args[i] === '--enter') continue
+      rest.push(args[i])
+    }
+    text = rest.join(' ')
+  }
+  if (windowSel) {
+    const w = await findWindow(st, windowSel)
+    await swayFocusId(st, w.id)
+    await sleep(120)
+  }
+  const r = await pasteText(st, text, { enter, delay: num(delay, 80) })
+  if (!r.ok) throw new Error('paste failed: ' + (r.error || r.stderr || ''))
+  console.log(JSON.stringify({ ok: true, chars: [...text].length, display: st.waylandDisplay, backend: 'wayland', enter }))
+}
+
+async function cmdWindow(args) {
+  const st = await requireLiveSession()
+  const sel = flagValue(args, '--window')
+  if (!sel) throw new Error('usage: vdesk window --window <sel> [--move x,y] [--resize w,h] [--maximize] [--activate]')
+  const w = await findWindow(st, sel)
+  const scale = getScale(st)
+  const id = w.id
+  if (hasFlag(args, '--activate')) await swayFocusId(st, id)
+  const mv = flagValue(args, '--move')
+  if (mv) {
+    const [x, y] = String(mv).split(',').map(Number)
+    if (![x, y].every(Number.isFinite)) throw new Error('--move must be x,y')
+    await swayCmd(st, '[con_id=' + id + '] floating enable')
+    const lx = round(x / scale), ly = round(y / scale)
+    try {
+      await swayCmd(st, '[con_id=' + id + '] move position ' + lx + ' ' + ly)
+    } catch (e) {
+      await swayCmd(st, '[con_id=' + id + '] move absolute position ' + lx + ' ' + ly)
+    }
+  }
+  const rs = flagValue(args, '--resize')
+  if (rs) {
+    const [ww, hh] = String(rs).split(',').map(Number)
+    if (![ww, hh].every(Number.isFinite)) throw new Error('--resize must be w,h')
+    await swayCmd(st, '[con_id=' + id + '] floating enable')
+    await swayCmd(st, '[con_id=' + id + '] resize set ' + round(ww / scale) + ' ' + round(hh / scale))
+  }
+  if (hasFlag(args, '--maximize')) {
+    try { await swayCmd(st, '[con_id=' + id + '] fullscreen disable') } catch { /* not fullscreen */ }
+    await swayCmd(st, '[con_id=' + id + '] floating enable')
+    const out = await currentSize(st)
+    if (!out) throw new Error('Wayland output is not available')
+    await swayCmd(st, '[con_id=' + id + '] resize set ' + round(out.w / scale) + ' ' + round(out.h / scale))
+    await swayCmd(st, '[con_id=' + id + '] move position 0 0')
+  }
+  await sleep(250)
+  const list = await listWindows(st)
+  const after = list.find(x => sameWindow(x.id, id))
+  console.log(JSON.stringify({ ok: true, id, backend: 'wayland', geometry: after ? { x: after.x, y: after.y, w: after.w, h: after.h } : null }, null, 2))
+}
+
+function logicalRectOf(rect, scale) {
+  const s = Number(scale) > 0 ? Number(scale) : 1
+  return { x: Math.round(rect.x / s), y: Math.round(rect.y / s), w: Math.max(1, Math.round(rect.w / s)), h: Math.max(1, Math.round(rect.h / s)) }
+}
+function scaledNode(node, scale) {
+  const s = Number(scale) > 0 ? Number(scale) : 1
+  if (!node || !Array.isArray(node.extents)) return node
+  return { ...node, extents: node.extents.map(v => Math.round(v * s)) }
+}
+async function atspiContexts(st, windowSel) {
+  const scale = getScale(st)
+  if (windowSel !== undefined && windowSel !== null) {
+    const w = await findWindow(st, windowSel)
+    return [{ rect: logicalRectOf(w, scale), title: w.title, window: w }]
+  }
+  const wins = await listWindows(st)
+  return wins.filter(w => w.title).map(w => ({ rect: logicalRectOf(w, scale), title: w.title, window: w }))
+}
+async function runAtspi(st, helperArgs) {
+  const r = await run('python3', [ATSPI_HELPER, ...helperArgs], sessionEnv(st), { timeout: 60000 })
+  if (!r.ok) {
+    const msg = (r.stderr || r.error || r.stdout || '').trim()
+    throw new Error('atspi helper failed: ' + msg.slice(0, 500))
+  }
+  try { return JSON.parse(r.stdout) } catch { throw new Error('atspi helper returned invalid JSON: ' + r.stdout.slice(0, 300)) }
+}
+async function atspiClickNode(st, node) {
+  if (node.actions && node.actions.length > 0) {
+    let idx = node.actions.findIndex(x => /click|press|activate|toggle|点击|按下|激活|切换|选择/i.test(x))
+    if (idx < 0) idx = 0
+    const r = await runAtspi(st, ['doaction', '--bus', node.bus, '--path', node.path, '--index', String(idx)])
+    if (r.ok) return { method: 'atspi-action', action: node.actions[idx] }
+  }
+  const cx = round(node.extents[0] + node.extents[2] / 2), cy = round(node.extents[1] + node.extents[3] / 2)
+  await cursorMovePhysical(st, { x: cx, y: cy })
+  await buttonClick(st, 1)
+  return { method: 'pointer', at: [cx, cy] }
+}
+async function cmdTree(args) {
+  const st = await requireLiveSession()
+  const windowSel = flagValue(args, '--window')
+  const maxDepth = flagValue(args, '--max-depth')
+  const maxNodes = flagValue(args, '--max-nodes')
+  const contexts = await atspiContexts(st, windowSel)
+  if (contexts.length === 0) {
+    console.log(JSON.stringify({ ok: true, nodes: [], visited: 0, truncated: false, limitReached: false, reason: 'no windows on display' }, null, 2))
+    return
+  }
+  const scale = getScale(st)
+  const nodes = []
+  let visited = 0, truncated = false, limitReached = false, firstError = null, okCount = 0
+  for (const ctx of contexts) {
+    try {
+      const out = await runAtspi(st, ['tree', '--rect', ctx.rect.x + ',' + ctx.rect.y + ',' + ctx.rect.w + ',' + ctx.rect.h,
+        '--title', ctx.title, '--rect-relative',
+        ...(maxDepth ? ['--max-depth', String(maxDepth)] : []),
+        ...(maxNodes ? ['--max-nodes', String(maxNodes)] : []),
+        ...(hasFlag(args, '--actions') ? ['--actions'] : []),
+      ])
+      if (out.ok) {
+        okCount++
+        for (const n of out.nodes || []) nodes.push(scaledNode(n, scale))
+        visited += out.visited || 0
+        truncated = truncated || !!out.truncated
+        limitReached = limitReached || !!out.limitReached
+      } else if (!firstError) firstError = out.error || 'atspi helper failed'
+    } catch (e) { if (!firstError) firstError = String(e.message || e) }
+  }
+  if (okCount === 0 && firstError) {
+    console.log(JSON.stringify({ ok: false, error: firstError }, null, 2))
+    return
+  }
+  console.log(JSON.stringify({ ok: true, nodes, visited, truncated, limitReached, ...(firstError ? { errors: [firstError] } : {}) }, null, 2))
+}
+async function cmdFind(args) {
+  const st = await requireLiveSession()
+  const windowSel = flagValue(args, '--window')
+  const text = flagValue(args, '--text')
+  const role = flagValue(args, '--role')
+  const limit = flagValue(args, '--limit')
+  const contexts = await atspiContexts(st, windowSel)
+  if (contexts.length === 0) {
+    console.log(JSON.stringify({ ok: true, matches: [], visited: 0, truncated: false, limitReached: false, reason: 'no windows on display' }, null, 2))
+    return
+  }
+  const scale = getScale(st)
+  const matches = []
+  let visited = 0, truncated = false, limitReached = false, firstError = null, okCount = 0
+  for (const ctx of contexts) {
+    try {
+      const out = await runAtspi(st, ['find', '--rect', ctx.rect.x + ',' + ctx.rect.y + ',' + ctx.rect.w + ',' + ctx.rect.h,
+        '--title', ctx.title, '--rect-relative',
+        ...(text ? ['--text', text] : []),
+        ...(role ? ['--role', role] : []),
+        ...(limit ? ['--limit', String(limit)] : []),
+        ...(hasFlag(args, '--actions') ? ['--actions'] : []),
+      ])
+      if (out.ok) {
+        okCount++
+        for (const n of out.matches || []) matches.push(scaledNode(n, scale))
+        visited += out.visited || 0
+        truncated = truncated || !!out.truncated
+        limitReached = limitReached || !!out.limitReached
+      } else if (!firstError) firstError = out.error || 'atspi helper failed'
+    } catch (e) { if (!firstError) firstError = String(e.message || e) }
+  }
+  if (okCount === 0 && firstError) {
+    console.log(JSON.stringify({ ok: false, error: firstError }, null, 2))
+    return
+  }
+  console.log(JSON.stringify({ ok: true, matches, visited, truncated, limitReached, ...(firstError ? { errors: [firstError] } : {}) }, null, 2))
+}
+async function ocrShot(st, opts) {
+  const res = await runHost('tesseract', ['--version'], { timeout: 5000 })
+  if (!res.ok) throw new Error('tesseract is not installed (OCR unavailable)')
+  const out = path.join(os.tmpdir(), 'vdesk-ocr-' + process.pid + '-' + Date.now() + '.png')
+  const meta = await captureShot(st, { windowSel: opts.windowSel, crop: opts.crop, out })
+  const big = out + '.2x.png'
+  const conv = await runHost('convert', [out, '-resize', '200%', big], { timeout: 30000 })
+  if (!conv.ok) { fs.rmSync(out, { force: true }); throw new Error('ocr resize failed: ' + (conv.stderr || conv.error).slice(0, 200)) }
+  const r = await runHost('tesseract', [big, 'stdout', '-l', opts.lang || 'chi_sim+eng', '--psm', String(opts.psm || 11), 'tsv'], { timeout: 120000 })
+  fs.rmSync(out, { force: true }); fs.rmSync(big, { force: true })
+  if (!r.ok) throw new Error('tesseract failed: ' + (r.stderr || r.error).slice(0, 300))
+  const words = []
+  const SCALE = 2
+  for (const line of r.stdout.split('\n').slice(1)) {
+    const cols = line.split('\t')
+    if (cols.length < 12) continue
+    const level = Number(cols[0])
+    if (level !== 5) continue
+    const text = cols[11]
+    if (!text || !text.trim()) continue
+    const left = Number(cols[6]) / SCALE, top = Number(cols[7]) / SCALE, width = Number(cols[8]) / SCALE, height = Number(cols[9]) / SCALE
+    words.push({
+      text: text.trim(), conf: Number(cols[10]),
+      x: round(meta.x + left), y: round(meta.y + top), w: round(width), h: round(height),
+      center: [round(meta.x + left + width / 2), round(meta.y + top + height / 2)],
+    })
+  }
+  return { meta, words }
+}
+async function cmdOcr(args) {
+  const st = await requireLiveSession()
+  const windowSel = flagValue(args, '--window')
+  const text = flagValue(args, '--text')
+  const cropArg = flagValue(args, '--crop')
+  const lang = flagValue(args, '--lang')
+  const { meta, words } = await ocrShot(st, { windowSel, crop: cropArg ? parseCrop(cropArg) : null, lang })
+  const matches = text ? words.filter(w => w.text.includes(text)) : words
+  console.log(JSON.stringify({ ok: true, meta, text: words.map(w => w.text).join(' '), words: matches }, null, 2))
+}
+async function cmdClickText(args) {
+  const st = await requireLiveSession()
+  const windowSel = flagValue(args, '--window')
+  const text = flagValue(args, '--text')
+  const role = flagValue(args, '--role')
+  const noOcr = hasFlag(args, '--no-ocr')
+  const enter = hasFlag(args, '--enter')
+  if (!text) throw new Error('usage: vdesk click-text --text <text> [--window sel] [--role role] [--no-ocr] [--enter]')
+  let match = null
+  try {
+    const contexts = await atspiContexts(st, windowSel)
+    const scale = getScale(st)
+    for (const ctx of contexts) {
+      const out = await runAtspi(st, ['find', '--rect', ctx.rect.x + ',' + ctx.rect.y + ',' + ctx.rect.w + ',' + ctx.rect.h,
+        '--title', ctx.title, '--rect-relative', '--text', text, ...(role ? ['--role', role] : []), '--limit', '5', '--actions'])
+      if (out.ok && out.matches && out.matches.length > 0) { match = scaledNode(out.matches[0], scale); break }
+    }
+  } catch { /* keep going to OCR */ }
+  if (match) {
+    const click = await atspiClickNode(st, match)
+    if (enter) await wtypeKeys(st, 'Return')
+    console.log(JSON.stringify({ ok: true, method: click.method, ...click, node: { role: match.role, name: match.name, extents: match.extents }, text: match.name }, null, 2))
+    return
+  }
+  if (!noOcr) {
+    try {
+      const { meta, words } = await ocrShot(st, { windowSel, lang: undefined })
+      const hit = words.find(w => w.text.includes(text))
+      if (hit) {
+        await cursorMovePhysical(st, { x: hit.center[0], y: hit.center[1] })
+        await buttonClick(st, 1)
+        if (enter) await wtypeKeys(st, 'Return')
+        console.log(JSON.stringify({ ok: true, method: 'ocr', at: hit.center, word: hit.text, meta }, null, 2))
+        return
+      }
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: 'no AT-SPI match; OCR fallback failed: ' + (e.message || e) }, null, 2))
+      return
+    }
+  }
+  console.log(JSON.stringify({ ok: false, error: 'text not found: ' + text }, null, 2))
 }
 
 async function startPreview(st) {
@@ -711,7 +1483,6 @@ async function startPreview(st) {
   if (!up) throw new Error('wayvnc did not open port ' + VNC_PORT)
   return child.pid
 }
-
 
 async function cmdPreview(args) {
   const st = await requireLiveSession()
@@ -743,22 +1514,38 @@ async function cmdView() {
 }
 
 function usage() {
-  console.log(`vdesk (wayland backend) — headless wlroots virtual desktop via Sway
-
-  vdesk start [WxH] [--vnc]      start headless Sway + private D-Bus (idempotent)
-  vdesk status                   JSON status
-  vdesk stop                     stop the virtual session and its apps
-  vdesk launch -- <argv...>      launch an app on the virtual Wayland display
-  vdesk windows                  list windows (JSON)
-  vdesk shot [--window id] [--out file]   screenshot via grim
-  vdesk act '<json steps>'       mouse/keyboard actions (move/click/type/key/drag/scroll/sleep/focus)
-  vdesk preview [--stop]         start/stop view-only wayvnc on 127.0.0.1:${VNC_PORT}
-  vdesk view                     open vncviewer on the human display (${process.env.VDESK_HUMAN_DISPLAY || process.env.DISPLAY || ':0'})
-
-  Environment: VDESK_BACKEND=wayland|x11|auto, VDESK_STATE_DIR, VDESK_VNC_PORT,
-  VDESK_HUMAN_DISPLAY, VDESK_CLI.
-  Requires: sway, swaymsg, dbus-daemon; grim for shots; wtype for type/key;
-  wayvnc for preview; vncviewer (and XWayland) for view.`)
+  console.log([
+    'vdesk (wayland backend) — headless wlroots virtual desktop via Sway',
+    '',
+    '  vdesk start [WxH] [--dpi N] [--vnc]   start headless Sway + private D-Bus (idempotent)',
+    '  vdesk status                         JSON status (size, dpi, scale, sway/vnc, atspi)',
+    '  vdesk stop                           stop the virtual session and its apps',
+    '  vdesk launch [--cwd DIR] [--env K=V]... -- <argv...>  launch an app',
+    '  vdesk windows                        list windows (JSON: id/pid/title/x/y/w/h/overrideRedirect)',
+    '  vdesk shot [--window sel] [--crop x,y,w,h] [--out file] [--json]',
+    '  vdesk act [--trace|--no-trace] <json steps or {steps,window,coord,trace}>',
+    '  vdesk wait <json condition>          wait for window/windowGone/titleChange/pixelChange',
+    '  vdesk diff --before A.png --after B.png [--threshold 0.02]',
+    '  vdesk paste --text <text> [--window sel] [--enter] [--delay ms]',
+    '  vdesk window --window sel [--move x,y] [--resize w,h] [--maximize] [--activate]',
+    '  vdesk tree [--window sel] [--max-depth N] [--max-nodes N] [--actions]',
+    '  vdesk find [--text text] [--role role] [--window sel] [--limit N] [--actions]',
+    '  vdesk click-text --text <text> [--window sel] [--role role] [--enter] [--no-ocr]',
+    '  vdesk ocr [--window sel] [--crop x,y,w,h] [--text filter] [--lang chi_sim+eng]',
+    '  vdesk preview [--stop]               start/stop view-only wayvnc on 127.0.0.1:' + VNC_PORT,
+    '  vdesk view                           open vncviewer on the human display',
+    '',
+    '  window selector: id (numeric or 0x...) | title regex | pid:1234 | focused | {"title":"...","pid":N,"id":"..."}',
+    '  act step coords: x,y (root / coord mode) | wx,wy (window client px) | cx,cy (0..1 of window) | drag from*/to*',
+    '  act coord mode : root | window | logical (x dpi/96 scale)',
+    '',
+    '  Environment: VDESK_BACKEND=wayland|x11|auto, VDESK_STATE_DIR, VDESK_VNC_PORT,',
+    '  VDESK_HUMAN_DISPLAY, VDESK_CLI.',
+    '  Requires: sway, swaymsg, dbus-daemon; grim for shots; wtype for type/key;',
+    '  ImageMagick for crop/diff/ocr; wl-clipboard for paste; tesseract for ocr;',
+    '  python3-dbus + at-spi2-core for tree/find (optional, OCR fallback for click-text);',
+    '  wayvnc for preview; vncviewer (and XWayland) for view.',
+  ].join('\n'))
 }
 
 export async function runWaylandCli(argv) {
@@ -772,6 +1559,14 @@ export async function runWaylandCli(argv) {
     else if (cmd === 'windows') await cmdWindows()
     else if (cmd === 'shot') await cmdShot(rest)
     else if (cmd === 'act') await cmdAct(rest)
+    else if (cmd === 'wait') await cmdWait(rest)
+    else if (cmd === 'diff') await cmdDiff(rest)
+    else if (cmd === 'paste') await cmdPaste(rest)
+    else if (cmd === 'window') await cmdWindow(rest)
+    else if (cmd === 'tree') await cmdTree(rest)
+    else if (cmd === 'find') await cmdFind(rest)
+    else if (cmd === 'click-text') await cmdClickText(rest)
+    else if (cmd === 'ocr') await cmdOcr(rest)
     else if (cmd === 'preview') await cmdPreview(rest)
     else if (cmd === 'view') await cmdView()
     else { usage(); process.exitCode = 2 }

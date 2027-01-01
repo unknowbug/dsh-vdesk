@@ -2,6 +2,28 @@
 
 版本号沿用 `bundle/package.json`（当前 `0.2.0`）。
 
+## [未发布] — 2027-01-02
+
+### 新增
+
+- 通用 headless wlroots（Sway）Wayland 后端 `bin/vdesk-wayland.mjs`：独立 `XDG_RUNTIME_DIR` 与私有 `dbus-daemon`，`WLR_BACKENDS=headless` + `WLR_RENDERER=pixman`，`xwayland disable`；清掉子进程的宿主 `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`/`DISPLAY`
+- `bin/vdesk.mjs` 按宿主自动分派：Wayland 宿主走 Wayland 后端，X11 宿主保持原 Xvfb 路径；`VDESK_BACKEND=x11|wayland|auto` 可覆盖（默认 auto）
+- Wayland 后端适配 v0.2.0 的 16 个 `vdesk_*` 工具：窗口选择器与窗口作用域坐标、`wait`/`waitFor`、root 截图 + 裁剪与 JSON 元数据、`diff`、`trace`、DPI/输出 scale（`--dpi N`）、`window` 管理（floating move/resize/fill）、`env` 透传、`paste`（`wl-copy` + `wtype`）、私有 AT-SPI（`at-spi-bus-launcher` + `at-spi2-registryd` + `AT_SPI_BUS_ADDRESS`，窗口相对 extents 换算）、OCR 与 OCR 回退
+- 浏览器隔离：Wayland 后端 Chromium 系注入独立 `--user-data-dir` 与 `--ozone-platform=wayland`；Firefox 系注入独立 `--profile`、`--new-instance`、`--no-remote`
+- 测试：`scripts/wayland-selftest.sh`（20 项）与 `scripts/wayland-features.sh`（43 项，缺可选依赖时跳过对应节）；`bundle/index.js` 的描述与提示词改为双后端中立
+- `bundle/package.json` 的 `engines.dsh` 扩为 `>=0.3.0-rc.4 <0.6.0 || >=0.4.1-alpha.2 <0.6.0`：原范围不匹配 `0.3.0-rc.4` 与 `0.4.1-alpha.2` 两个预发布版（SemVer 预发布匹配规则）
+
+### 修复
+
+- Fedora 的 `/usr/bin/sway` 带 `cap_sys_nice=ep` 文件能力，进程的 `/proc/PID/environ` 连同一用户也不可读；Wayland `stop` 改为按唯一 Sway 配置路径、私有 bus 路径、wayvnc pid/参数及可读时的环境标记识别进程，避免漏杀 `sway`
+- X11 相关回归脚本（`selftest.sh` / `regression.sh` / `browser-isolation.sh` / `features.sh`）显式设置 `VDESK_BACKEND=x11`，保证在 Wayland 宿主上手动运行 X11 回归时不会被自动分派到 Wayland 后端
+- Wayland 状态下 `vdesk_atspi.py` 优先使用显式 `AT_SPI_BUS_ADDRESS`，并支持 `--rect-relative` 将窗口相对 extents 偏移到屏幕坐标；私有会话的 AT-SPI 守护进程由 CLI 直接启动，避开受限 D-Bus 激活环境
+- Wayland 状态目录过深时 `dbus-daemon` 会触发 AF_UNIX socket 路径长度上限，README 记录并建议使用默认短路径
+
+### 变更
+
+- README 记录双后端架构、Wayland 依赖/工具映射/测试/已知限制，以及 v0.2.0 新能力在 Wayland 后端的实现差异（`window --maximize` 填满输出、Wayland 不做无窗口 Chromium 回收等）
+
 ## [0.2.0] — 2027-01-01
 
 复杂 UI / GDI 缩放调试能力包。

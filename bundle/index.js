@@ -1,4 +1,4 @@
-// dsh-vdesk — 给 DSH 一个独立的虚拟 X 桌面（Xvfb :99 + openbox），供 AI 做 GUI 操作/测试，
+// dsh-vdesk — 给 DSH 一个独立的虚拟桌面（X11: Xvfb :99 + openbox；Wayland: headless Sway），供 AI 做 GUI 操作/测试，
 // 不抢人类的鼠标、焦点与剪贴板。所有工具都通过 bin/vdesk.mjs 执行（纯 Node 标准库）。
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -12,24 +12,25 @@ const CLI = process.env.VDESK_CLI || fileURLToPath(new URL('../bin/vdesk.mjs', i
 export const name = 'dsh-vdesk'
 export const inject = ['tools', 'systemPrompt']
 
-const GUIDANCE = `You have an isolated virtual X desktop for GUI work (display :99, 1920x1080).
+const GUIDANCE = `You have an isolated virtual desktop for GUI work: Xvfb :99 + openbox on an X11 host, or a private headless Sway session on a Wayland host.
 
 Use the vdesk_* tools whenever a task involves GUI: launching GUI apps, clicking, typing,
-screenshots, UI tests, or verifying a GUI's behaviour. Do NOT drive DISPLAY :0 with
-xdotool/import; do NOT open GUI apps on the human's desktop. The vdesk tools always target
-the virtual display, so the human can keep using the computer undisturbed.
+screenshots, UI tests, or verifying a GUI's behaviour. Do NOT drive the human's real desktop
+with xdotool/import; do NOT open GUI apps on the human's desktop. The vdesk tools always target
+the virtual desktop, so the human can keep using the computer undisturbed.
 
 Typical loop:
-  1. vdesk_start  (idempotent; starts Xvfb + openbox if needed; optional dpi)
+  1. vdesk_start  (idempotent; starts Xvfb + openbox on X11, headless Sway on Wayland; optional dpi)
   2. vdesk_launch {argv:["xterm"]}   (any GUI program; argv array, no shell; optional env)
-  3. vdesk_windows  (find window ids / titles / geometry; x,y,w,h are the CLIENT area)
+  3. vdesk_windows  (find window ids / titles / geometry; x,y,w,h are the client area)
   4. vdesk_screenshot  -> JSON with path (call read_image on the path) plus x,y,w,h,dpi,scale
   5. vdesk_act {steps:[...], window:"title regex"}  (click / move / type / key / drag / scroll / sleep / focus / paste)
   6. vdesk_wait {...} or per-step waitFor to wait for a window / title change / pixel change
   7. vdesk_screenshot again (or vdesk_diff) to verify the outcome from fresh state
   8. vdesk_stop when finished (optional)
 
-Coordinates: window x,y,w,h are the client area origin/size from xwininfo. In vdesk_act you can give
+Coordinates: window x,y,w,h are the client area origin/size reported by vdesk_windows
+  (xwininfo on X11, Sway window rect on Wayland). In vdesk_act you can give
   x,y    root/screen pixels (or interpreted per coord: 'root' | 'window' | 'logical' where logical = pixels / (dpi/96))
   wx,wy  pixels relative to the window client area (needs a window selector; top-level or per-step "window")
   cx,cy  fraction 0..1 of the window client area
@@ -41,27 +42,30 @@ For complex UIs prefer semantic targeting over guessed pixels:
   vdesk_find {text?, role?, window?} -> matching nodes with extents and actions
   vdesk_click_text {text, window?} -> clicks via AT-SPI action, else pointer, else OCR (tesseract)
   vdesk_ocr {window?} -> tesseract text boxes in screen coordinates (fallback for apps without AT-SPI, e.g. Wine)
-Text entry: vdesk_paste {text} writes to the :99 clipboard and sends Ctrl+V (works with CJK/IME, keeps
-clipboard isolation from :0); use type{} only for ASCII into simple fields.
+Text entry: vdesk_paste {text} writes to the virtual desktop's own clipboard and sends Ctrl+V
+(xclip on X11, wl-copy on Wayland); it keeps clipboard isolation from the human desktop and works
+with CJK/IME text. Use type{} only for ASCII into simple fields.
 
-DPI facts: vdesk_status reports dpi, xftDpi, scale (dpi/96) and the wine prefix LogPixels if readable;
-vdesk_start {dpi:N} sets the X server DPI (Xvfb -dpi on cold start, xrandr --dpi when already running).
+DPI facts: on X11 vdesk_status reports dpi, xftDpi, scale (dpi/96) and the wine prefix LogPixels;
+vdesk_start {dpi:N} sets the X server DPI (Xvfb -dpi / xrandr --dpi). On Wayland dpi/scale come
+from the Sway output scale (no xftDpi/wine fields); vdesk_start {dpi:N} changes that scale.
 vdesk_act is logged to a trace dir (before/after PNG + steps JSON) by default; set trace:false to skip.
 
-The cua_driver_native__* / cua_* tools operate the human's physical desktop (:0) — do not
+The cua_driver_native__* / cua_* tools operate the human's physical desktop — do not
 use them for GUI tests; use vdesk_* instead. Shell build/test commands that need no GUI can
 run normally on the host.
 
-The virtual display uses software rendering (llvmpipe), so GPU-heavy GUIs may be slow there;
-plain apps, dialogs, installers and text tools work normally. vdesk_preview starts a
-view-only VNC on 127.0.0.1:5999 so the human can watch via vncviewer.
+The virtual desktop uses software rendering (llvmpipe on X11, pixman on Wayland), so GPU-heavy
+GUIs may be slow there; plain apps, dialogs, installers and text tools work normally.
+vdesk_preview starts a view-only VNC on 127.0.0.1:5999 so the human can watch via vncviewer.
 
 Chromium-based browsers (Edge/Chrome/Chromium/Brave/Vivaldi/Opera/Yandex) launched through
 vdesk_launch automatically get an isolated --user-data-dir under the vdesk state dir; if you
-pass --user-data-dir yourself it is respected. Never point them at the human's own profile
-(~/.config/microsoft-edge, ~/.local/share/pwa-dsh, ...): the existing instance on DISPLAY :0
-takes over the launch and the window opens on the human's screen. To clean up browsers on the
-virtual display use vdesk_stop or the specific pid, never pkill by browser name.`
+pass --user-data-dir yourself it is respected. On Wayland hosts, Firefox-based browsers also
+get an isolated --profile plus --new-instance --no-remote. Never point them at the human's own
+profile (~/.config/microsoft-edge, ~/.local/share/pwa-dsh, ...): the existing instance on the
+human's desktop takes over the launch and the window opens there. To clean up browsers on the
+virtual desktop use vdesk_stop or the specific pid, never pkill by browser name.`
 
 const textOutput = {
   schema: { type: 'string' },
@@ -98,12 +102,12 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_start',
-    description: 'Start the isolated virtual X desktop (Xvfb :99 + openbox). Idempotent. Optionally set X DPI and start a view-only VNC preview.',
+    description: 'Start the isolated virtual desktop (Xvfb :99 + openbox on X11, headless Sway on Wayland). Idempotent. Optionally set DPI (X server DPI on X11, Sway output scale on Wayland) and start a view-only VNC preview.',
     parameters: {
       type: 'object',
       properties: {
         size: { type: 'string', description: 'Screen size WxH, default 1920x1080' },
-        dpi: { type: 'number', description: 'X server DPI (Xvfb -dpi on cold start, xrandr --dpi when already running)' },
+        dpi: { type: 'number', description: 'DPI (Xvfb -dpi / xrandr --dpi on X11; Sway output scale on Wayland)' },
         vnc: { type: 'boolean', description: 'Also start view-only VNC on 127.0.0.1:5999' },
       },
     },
@@ -119,7 +123,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_status',
-    description: 'Report the virtual desktop status as JSON: alive, size, dpi, xftDpi, scale, xvfb/openbox pid, VNC address, wine prefix LogPixels.',
+    description: 'Report the virtual desktop status as JSON: backend, alive, size, dpi, scale, VNC address; X11 adds xftDpi/xvfb/openbox/wine, Wayland adds waylandDisplay/sway/atspi.',
     parameters: { type: 'object', properties: {} },
     output: textOutput,
     async execute() { return run(['status']) },
@@ -127,7 +131,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_stop',
-    description: 'Stop the virtual desktop (kills Xvfb, openbox, x11vnc and all apps on :99).',
+    description: 'Stop the virtual desktop (X11: kills Xvfb, openbox, x11vnc and all apps on :99; Wayland: kills headless Sway, private D-Bus, AT-SPI, wayvnc and all apps).',
     parameters: { type: 'object', properties: {} },
     output: textOutput,
     async execute() { return run(['stop']) },
@@ -135,7 +139,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_launch',
-    description: 'Launch a GUI program on the virtual display (argv array; no shell). Returns its PID. Chromium-based browsers automatically get an isolated --user-data-dir unless argv already sets one. env passes extra environment variables.',
+    description: 'Launch a GUI program on the virtual display (argv array; no shell). Returns its PID and backend. Chromium-based browsers get an isolated --user-data-dir unless argv already sets one; on Wayland Firefox-based browsers also get an isolated profile. env passes extra environment variables.',
     parameters: {
       type: 'object',
       properties: {
@@ -161,7 +165,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_windows',
-    description: 'List windows on the virtual display as JSON: id, pid, title, and the client-area geometry x, y, w, h (from xwininfo, not the frame), plus overrideRedirect.',
+    description: 'List windows on the virtual display as JSON: id, pid, title, geometry x, y, w, h (client area; xwininfo on X11, Sway window rect on Wayland), plus overrideRedirect.',
     parameters: { type: 'object', properties: {} },
     output: textOutput,
     async execute() { return run(['windows']) },
@@ -169,11 +173,11 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_screenshot',
-    description: 'Capture the virtual display (or a window region) from the ROOT window and crop. Returns JSON {path, x, y, w, h, dpi, scale, window}. Call read_image on the path. Root cropping also captures override-redirect popups/menus.',
+    description: 'Capture the virtual display (or a window/crop region) from a root screenshot and crop. Returns JSON {path, x, y, w, h, dpi, scale, window}. Call read_image on the path. Cropping captures overlays; Wayland captures the composited screen so overlapping windows may be included.',
     parameters: {
       type: 'object',
       properties: {
-        windowId: { type: 'string', description: 'Optional window id from vdesk_windows (e.g. 0x0040000c); crops to the window client area' },
+        windowId: { type: 'string', description: 'Optional window id from vdesk_windows (X11 e.g. 0x0040000c; Wayland numeric e.g. 5); crops to the window client area' },
         window: windowSelector,
         crop: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4, description: 'Optional root-space crop [x, y, w, h]' },
         out: { type: 'string', description: 'Optional output path; default under the vdesk state dir' },
@@ -192,7 +196,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_act',
-    description: 'Send mouse/keyboard steps to the virtual display, in order. Step actions: move{x,y|wx,wy|cx,cy}, click{x?,y?,button?,count?}, dblclick, rightclick, type{text}, key{keys}, drag{from*,to*}, scroll{direction,amount}, sleep{ms}, focus{windowId}, windowclose{windowId}, paste{text,enter?}. Steps may carry waitFor{} (same keys as vdesk_wait). Top level: window (selector used for wx/wy/cx/cy), coord ("root"|"window"|"logical"), trace (default true: saves before/after PNG + steps JSON). Returns per-step ok/at/wait.',
+    description: 'Send mouse/keyboard steps to the virtual display, in order. Step actions: move{x,y|wx,wy|cx,cy}, click{x?,y?,button?,count?}, dblclick, rightclick, type{text}, key{keys}, drag{from*,to*}, scroll{direction,amount}, sleep{ms}, focus{windowId}, windowclose{windowId}, paste{text,enter?}. Steps may carry waitFor{} (same keys as vdesk_wait). Top level: window (selector used for wx/wy/cx/cy), coord ("root"|"window"|"logical"), trace (default true: saves before/after PNG + steps JSON). Wayland uses swaymsg/wtype and wl-copy for paste. Returns per-step ok/at/wait.',
     parameters: {
       type: 'object',
       properties: {
@@ -266,7 +270,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_paste',
-    description: 'Set the :99 clipboard to text (xclip on the virtual display) and send Ctrl+V; optional enter presses Return, optional window activates the window first. Keeps clipboard isolation from :0 and works with CJK/IME text.',
+    description: 'Set the virtual desktop clipboard to text (xclip on X11, wl-copy on Wayland) and send Ctrl+V; optional enter presses Return, optional window activates the window first. Keeps clipboard isolation from the human desktop and works with CJK/IME text.',
     parameters: {
       type: 'object',
       properties: {
@@ -289,7 +293,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_window',
-    description: 'Manage a window: move to x,y, resize to w,h, maximize, or activate. Returns the resulting client geometry. Use it to hold client size fixed when comparing DPI/layout.',
+    description: 'Manage a window: move to x,y, resize to w,h, maximize, or activate. Returns the resulting geometry. On Wayland, move/resize enables floating and maximize fills the output (not Sway fullscreen).',
     parameters: {
       type: 'object',
       properties: {
@@ -314,7 +318,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_tree',
-    description: 'AT-SPI accessibility tree of a window (or all windows on the display) as JSON nodes: role, name, extents [x,y,w,h] in screen coords, childCount, depth, optional actions. Apps without AT-SPI return empty.',
+    description: 'AT-SPI accessibility tree of a window (or all windows on the display) as JSON nodes: role, name, extents [x,y,w,h] in screen coords, childCount, depth, optional actions. Apps without AT-SPI return empty. X11 uses the shared session bus filtered by window titles; Wayland starts a private accessibility bus for the session.',
     parameters: {
       type: 'object',
       properties: {

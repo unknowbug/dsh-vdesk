@@ -1097,28 +1097,41 @@ function usage() {
 `)
 }
 
+function selectBackend() {
+  const explicit = String(process.env.VDESK_BACKEND || '').trim().toLowerCase()
+  if (explicit === 'x11' || explicit === 'wayland') return explicit
+  const hostWayland = (process.env.XDG_SESSION_TYPE || '').toLowerCase() === 'wayland' || !!process.env.WAYLAND_DISPLAY
+  return hostWayland ? 'wayland' : 'x11'
+}
+
 const [cmd, ...rest] = process.argv.slice(2)
-try {
-  if (!cmd || cmd === '--help' || cmd === '-h') usage()
-  else if (cmd === 'start') await cmdStart(rest)
-  else if (cmd === 'status') await cmdStatus()
-  else if (cmd === 'stop') await cmdStop()
-  else if (cmd === 'launch') await cmdLaunch(rest)
-  else if (cmd === 'windows') await cmdWindows()
-  else if (cmd === 'shot') await cmdShot(rest)
-  else if (cmd === 'act') await cmdAct(rest)
-  else if (cmd === 'wait') await cmdWait(rest)
-  else if (cmd === 'diff') await cmdDiff(rest)
-  else if (cmd === 'paste') await cmdPaste(rest)
-  else if (cmd === 'window') await cmdWindow(rest)
-  else if (cmd === 'tree') await cmdTree(rest)
-  else if (cmd === 'find') await cmdFind(rest)
-  else if (cmd === 'click-text') await cmdClickText(rest)
-  else if (cmd === 'ocr') await cmdOcr(rest)
-  else if (cmd === 'preview') await cmdPreview(rest)
-  else if (cmd === 'view') await cmdView()
-  else { usage(); process.exitCode = 2 }
-} catch (e) {
-  console.error('vdesk error: ' + (e && e.message ? e.message : String(e)))
-  process.exitCode = 1
+if (selectBackend() === 'wayland') {
+  // Keep the X11 implementation untouched; the Wayland backend is a separate module.
+  const { runWaylandCli } = await import('./vdesk-wayland.mjs')
+  await runWaylandCli(process.argv.slice(2))
+} else {
+  try {
+    if (!cmd || cmd === '--help' || cmd === '-h') usage()
+    else if (cmd === 'start') await cmdStart(rest)
+    else if (cmd === 'status') await cmdStatus()
+    else if (cmd === 'stop') await cmdStop()
+    else if (cmd === 'launch') await cmdLaunch(rest)
+    else if (cmd === 'windows') await cmdWindows()
+    else if (cmd === 'shot') await cmdShot(rest)
+    else if (cmd === 'act') await cmdAct(rest)
+    else if (cmd === 'wait') await cmdWait(rest)
+    else if (cmd === 'diff') await cmdDiff(rest)
+    else if (cmd === 'paste') await cmdPaste(rest)
+    else if (cmd === 'window') await cmdWindow(rest)
+    else if (cmd === 'tree') await cmdTree(rest)
+    else if (cmd === 'find') await cmdFind(rest)
+    else if (cmd === 'click-text') await cmdClickText(rest)
+    else if (cmd === 'ocr') await cmdOcr(rest)
+    else if (cmd === 'preview') await cmdPreview(rest)
+    else if (cmd === 'view') await cmdView()
+    else { usage(); process.exitCode = 2 }
+  } catch (e) {
+    console.error('vdesk error: ' + (e && e.message ? e.message : String(e)))
+    process.exitCode = 1
+  }
 }
