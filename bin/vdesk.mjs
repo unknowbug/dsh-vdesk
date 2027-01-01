@@ -181,13 +181,76 @@ async function cmdStop() {
   console.log(`vdesk stopped (${targets.length} process${targets.length === 1 ? '' : 'es'})`)
 }
 
+// —— Chromium 系浏览器：默认注入独立 --user-data-dir ——
+// 不注入的话，同一 user-data-dir 的已有实例（可能开在人类 :0 上）会通过 SingletonLock 接管这次启动：
+// 新进程退出、窗口直接开在对方屏幕上（实测：在 :99 用 :98 上的 profile 启动，窗口出现在 :98）。
+const CHROMIUM_BROWSER_PREFIXES = ['google-chrome', 'chromium', 'microsoft-edge', 'msedge', 'brave', 'vivaldi', 'opera', 'yandex-browser']
+
+function chromiumBrowserKind(program) {
+  const names = new Set([path.basename(program).toLowerCase()])
+  try { names.add(path.basename(fs.realpathSync(program)).toLowerCase()) } catch {}
+  for (const n of names) {
+    for (const pre of CHROMIUM_BROWSER_PREFIXES) {
+      if (n === pre || n.startsWith(pre + '-')) return pre
+    }
+  }
+  return null
+}
+
+function hasUserDataDir(v) {
+  return v.some(a => a === '--user-data-dir' || a.startsWith('--user-data-dir='))
+}
+
+function browserProfileDir(kind) {
+  const dispTag = DISPLAY.replace(/[^A-Za-z0-9_-]/g, '_')
+  return path.join(STATE_DIR, 'browser-profiles', dispTag, kind)
+}
+
+// 同 profile 的残留实例若在本 display 没有任何窗口（windowclose 只销毁窗口、不结束进程），
+// 新的启动会被 Singleton 转发到这个“看不见”的实例上，永远等不到窗口 → 启动前先回收它。
+// 注意：Chromium 会 setproctitle，把 /proc/<pid>/cmdline 改写成「空格拼接的单字符串」，
+// 所以这里不能用 argv 数组精确匹配，只能在 cmdline 文本里找精确的 --user-data-dir=<profile>，
+// 再确认第一段可执行文件名仍然是 Chromium 系浏览器。
+function processUsesProfile(p, profile) {
+  if (!p.cmdline.includes(`--user-data-dir=${profile}`)) return false
+  const exe = (p.argv[0] || '').split(/\s+/)[0]
+  const base = path.basename(exe).toLowerCase()
+  return CHROMIUM_BROWSER_PREFIXES.some(pre => base === pre || base.startsWith(pre + '-'))
+}
+
+async function recycleWindowlessInstance(profile) {
+  let users = procList().filter(p => processUsesProfile(p, profile))
+  if (users.length === 0) return
+  const w = await xrun('wmctrl', ['-lp'], { timeout: 4000 })
+  const winPids = new Set()
+  if (w.ok) for (const line of w.stdout.split('\n')) {
+    const f = line.trim().split(/\s+/)
+    if (f.length >= 3 && /^\d+$/.test(f[2])) winPids.add(Number(f[2]))
+  }
+  if (users.some(p => winPids.has(p.pid))) return // 有窗口 → 让 Singleton 正常复用
+  for (const p of users) { try { process.kill(p.pid, 'SIGTERM') } catch {} }
+  await sleep(500)
+  users = procList().filter(p => processUsesProfile(p, profile))
+  for (const p of users) { try { process.kill(p.pid, 'SIGKILL') } catch {} }
+}
+
 async function cmdLaunch(args) {
   const sep = args.indexOf('--')
-  const argv = sep >= 0 ? args.slice(sep + 1) : args
+  const argv = args.slice(sep >= 0 ? sep + 1 : 0)
   if (argv.length === 0) throw new Error('usage: vdesk launch -- <program> [args...]')
   const cwdIdx = args.indexOf('--cwd')
   const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : undefined
-  const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: 'ignore', env: envWithDisplay(), cwd })
+  // Chromium 系浏览器默认注入按 display+浏览器 隔离的 user-data-dir；显式给了就尊重用户的。
+  const outArgv = argv.slice()
+  let injectedProfile = null
+  const kind = chromiumBrowserKind(argv[0])
+  if (kind && !hasUserDataDir(outArgv)) {
+    injectedProfile = browserProfileDir(kind)
+    fs.mkdirSync(injectedProfile, { recursive: true })
+    await recycleWindowlessInstance(injectedProfile)
+    outArgv.push(`--user-data-dir=${injectedProfile}`)
+  }
+  const child = spawn(outArgv[0], outArgv.slice(1), { detached: true, stdio: 'ignore', env: envWithDisplay(), cwd })
   // spawn 的失败是异步事件（ENOENT/EACCES）：必须等它，否则会以未处理 error 事件崩掉，
   // 还会先打印一行没有 pid 的 JSON。
   await new Promise((resolve, reject) => {
@@ -195,7 +258,7 @@ async function cmdLaunch(args) {
     child.once('spawn', resolve)
   })
   child.unref()
-  console.log(JSON.stringify({ pid: child.pid, argv, display: DISPLAY }))
+  console.log(JSON.stringify({ pid: child.pid, argv: outArgv, display: DISPLAY, profile: injectedProfile }))
 }
 
 async function cmdWindows() {

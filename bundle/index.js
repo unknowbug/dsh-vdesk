@@ -38,7 +38,14 @@ run normally on the host.
 
 The virtual display uses software rendering (llvmpipe), so GPU-heavy GUIs may be slow there;
 plain apps, dialogs, installers and text tools work normally. vdesk_preview starts a
-view-only VNC on 127.0.0.1:5999 so the human can watch via vncviewer.`
+view-only VNC on 127.0.0.1:5999 so the human can watch via vncviewer.
+
+Chromium-based browsers (Edge/Chrome/Chromium/Brave/Vivaldi/Opera/Yandex) launched through
+vdesk_launch automatically get an isolated --user-data-dir under the vdesk state dir; if you
+pass --user-data-dir yourself it is respected. Never point them at the human's own profile
+(~/.config/microsoft-edge, ~/.local/share/pwa-dsh, ...): the existing instance on DISPLAY :0
+takes over the launch and the window opens on the human's screen. To clean up browsers on the
+virtual display use vdesk_stop or the specific pid, never pkill by browser name.`
 
 const textOutput = {
   schema: { type: 'string' },
@@ -108,7 +115,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_launch',
-    description: 'Launch a GUI program on the virtual display (argv array; no shell). Returns its PID.',
+    description: 'Launch a GUI program on the virtual display (argv array; no shell). Returns its PID. Chromium-based browsers automatically get an isolated --user-data-dir unless argv already sets one.',
     parameters: {
       type: 'object',
       properties: {
