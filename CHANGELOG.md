@@ -1,6 +1,31 @@
 # 变更记录
 
-版本号沿用 `bundle/package.json`（当前 `0.1.0`）。
+版本号沿用 `bundle/package.json`（当前 `0.2.0`）。
+
+## [0.2.0] — 2027-01-01
+
+复杂 UI / GDI 缩放调试能力包。
+
+### 新增
+
+- 窗口作用域坐标：`vdesk_act` 支持 `wx,wy`（窗口客户区像素）、`cx,cy`（0..1 比例）、顶层 `coord: root|window|logical`（logical = 像素 ÷ dpi/96）；`drag` 支持 `fromWx/fromWy/toWx/toWy`、`fromCx/fromCy/toCx/toCy`；每步可带 `waitFor`
+- 窗口选择器：`0x…` id / 标题正则 / `pid:N` / `focused`，可用于 `vdesk_act` 的 `window`、`focus`/`windowclose`、截图、wait、tree/find/click-text、window 管理
+- 窗口几何改用 `xwininfo` 的 Absolute upper-left（客户区原点；`wmctrl -lG`/`xdotool getwindowgeometry` 会偏一个窗口装饰边框），`vdesk_windows` 增加 `overrideRedirect`
+- 截图 `vdesk_screenshot`：root 截图 + 按窗口/`crop:[x,y,w,h]` 裁剪（捕获 override-redirect 弹层/菜单），返回 JSON `{path,x,y,w,h,dpi,scale,window}`
+- `vdesk_diff`：两张 PNG 的变化像素数、比例、变化包围盒（PNG24 归一化后 difference+threshold，规避灰阶/调色板图合成 bug）
+- `vdesk_act` trace：默认保存 `<state>/trace/<时间戳>/` 的 before.png / after.png / steps.json（含解析后的坐标），`trace:false` 关闭
+- `vdesk_wait`：window / windowGone / windowId / windowIdGone / titleChange / pixelChange（带 timeoutMs、intervalMs）；titleChange 记住窗口 id 而不是重解析选择器
+- DPI：`vdesk_start --dpi N`（冷启动 `Xvfb -dpi`，已存活 `xrandr --dpi`）；`vdesk_status` 增加 `dpi`、`xftDpi`、`scale`、`xvfb`、`wine {prefix, logPixels}`
+- `vdesk_launch` 增加 `env` 透传（`--env K=V`）
+- `vdesk_paste`：写入 `:99` 剪贴板（xclip）后 Ctrl+V，`enter` 再按 Return；`vdesk_act` 也有 `paste` step；保留 `:0` 剪贴板隔离
+- `vdesk_window`：移动 / 缩放 / 最大化 / 激活
+- 语义层：`vdesk_tree` / `vdesk_find`（AT-SPI，经 `bin/vdesk_atspi.py` + python3-dbus，按窗口标题过滤共享会话总线里的 `:0` 应用，工具包窗口相对 extents 自动加偏移）、`vdesk_click_text`（AT-SPI action → 节点中心 → OCR 词框）、`vdesk_ocr`（tesseract，2x 放大 + psm 11）
+- 新测试 `scripts/features.sh`（38 项）；插件工具从 8 个增至 16 个
+
+### 兼容性
+
+- 旧参数继续可用：`shot --window <id>` 仍是窗口裁剪（现在从 root 裁剪，包含弹层）、`act` 仍是步骤数组、`vdesk_screenshot` 返回改为 JSON（含 `path` 字段）；CLI `shot` 不加 `--json` 时仍只打印路径
+- `vdesk_windows` 的 `x,y` 现在是 `xwininfo` 客户区原点（比旧 `wmctrl -lG` 更准，值可能相差一个装饰边框）
 
 ## [0.1.0] — 2027-01-01
 

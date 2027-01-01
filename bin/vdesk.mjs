@@ -1,15 +1,22 @@
 #!/usr/bin/env node
 // vdesk — 管理一个独立的虚拟 X 桌面（默认 :99），供 AI 做 GUI 操作，不干扰人类 :0。
-// 纯 Node 标准库，无第三方依赖。
+// 纯 Node 标准库，无第三方依赖（AT-SPI 走同仓库的 python3-dbus 辅助脚本；OCR 需要 tesseract）。
+// 坐标约定：窗口的客户区原点以 xwininfo 的 Absolute upper-left 为准（wmctrl/xdotool 对
+// reparent 的窗口会差一个装饰边框，不能拿来当客户区原点）。
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
+import { fileURLToPath } from 'node:url'
 
 const pexec = promisify(execFile)
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
+const ATSPI_HELPER = path.join(SCRIPT_DIR, 'vdesk_atspi.py')
 const STATE_DIR = process.env.VDESK_STATE_DIR || '/tmp/dsh-vdesk'
 const STATE_FILE = path.join(STATE_DIR, 'state.json')
 const SHOT_DIR = path.join(STATE_DIR, 'shots')
+const TRACE_DIR = path.join(STATE_DIR, 'trace')
 const DISPLAY = process.env.VDESK_DISPLAY || ':99'
 const VNC_PORT = Number(process.env.VDESK_VNC_PORT || 5999)
 
@@ -80,6 +87,15 @@ async function currentSize() {
   return m ? { w: Number(m[1]), h: Number(m[2]) } : null
 }
 
+async function displayBounds() {
+  const cur = await currentSize()
+  if (cur) return cur
+  const r = await xrun('xdpyinfo', [], { timeout: 4000 })
+  const m = r.ok ? r.stdout.match(/dimensions:\s*(\d+)x(\d+)\s*pixels/) : null
+  if (m) return { w: Number(m[1]), h: Number(m[2]) }
+  throw new Error('display ' + DISPLAY + ' is not available')
+}
+
 function spawnDetached(cmd, args, env = {}) {
   const child = spawn(cmd, args, { detached: true, stdio: 'ignore', env: envWithDisplay(env) })
   child.unref()
@@ -127,13 +143,377 @@ async function stopPreview() {
   return pid
 }
 
+// ───────────────────────── 小工具 ─────────────────────────
+function num(v, d) { const n = Number(v); return Number.isFinite(n) ? n : d }
+function flagValue(args, name) { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined }
+function hasFlag(args, name) { return args.includes(name) }
+function fd(s, names) { for (const n of names) if (s[n] !== undefined) return s[n]; return undefined }
+function toInt(v) { return typeof v === 'string' ? parseInt(v, 0) : v }
+function round(v) { return Math.round(v) }
+
+// ───────────────────────── DPI ─────────────────────────
+async function getDpi() {
+  const r = await xrun('xdpyinfo', [], { timeout: 4000 })
+  if (!r.ok) return null
+  const m = r.stdout.match(/resolution:\s*(\d+)x(\d+)\s*dots per inch/)
+  if (!m) return null
+  const x = Number(m[1]), y = Number(m[2])
+  return { x, y, value: x === y ? x : undefined }
+}
+
+async function getXftDpi() {
+  const r = await xrun('xrdb', ['-query'], { timeout: 4000 })
+  if (!r.ok) return null
+  const m = r.stdout.match(/^Xft\.dpi:\s*([\d.]+)/m)
+  return m ? Number(m[1]) : null
+}
+
+function readWineLogPixels() {
+  const prefix = process.env.WINEPREFIX || path.join(process.env.HOME || '', '.wine')
+  const reg = path.join(prefix, 'user.reg')
+  try {
+    const text = fs.readFileSync(reg, 'utf8')
+    const i = text.indexOf('[Control Panel\\\\Desktop]')
+    if (i < 0) return null
+    const sec = text.slice(i).split(/\n\[/)[0]
+    const m = sec.match(/"LogPixels"=dword:([0-9a-fA-F]+)/)
+    if (!m) return null
+    return parseInt(m[1], 16)
+  } catch { return null }
+}
+
+// ───────────────────────── 窗口 ─────────────────────────
+async function wmctrlWindows() {
+  const r = await xrun('wmctrl', ['-lGp'])
+  if (!r.ok) throw new Error('wmctrl failed: ' + r.stderr)
+  const list = []
+  for (const line of r.stdout.split('\n')) {
+    const s = line.trim(); if (!s) continue
+    const m = s.match(/^(0x[0-9a-fA-F]+)\s+(-?\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/)
+    if (!m) continue
+    list.push({ id: m[1], desktop: Number(m[2]), pid: Number(m[3]), x: Number(m[4]), y: Number(m[5]), w: Number(m[6]), h: Number(m[7]), title: m[9] || '' })
+  }
+  return list
+}
+
+async function xwininfoWindow(id) {
+  const r = await xrun('xwininfo', ['-id', String(id)], { timeout: 5000 })
+  if (!r.ok) return null
+  const out = r.stdout
+  const gx = out.match(/Absolute upper-left X:\s*(-?\d+)/)
+  const gy = out.match(/Absolute upper-left Y:\s*(-?\d+)/)
+  const gw = out.match(/Width:\s*(\d+)/)
+  const gh = out.match(/Height:\s*(\d+)/)
+  if (!gx || !gy || !gw || !gh) return null
+  return {
+    x: Number(gx[1]), y: Number(gy[1]), w: Number(gw[1]), h: Number(gh[1]),
+    overrideRedirect: /Override Redirect State:\s*yes/.test(out),
+    mapState: (out.match(/Map State:\s*(\S+)/) || [])[1] || null,
+  }
+}
+
+// 窗口几何：id/pid/title 来自 wmctrl，客户区原点/尺寸来自 xwininfo（已实测：xwininfo 的
+// Absolute upper-left 才是客户区起点；wmctrl -lG 与 xdotool getwindowgeometry 会偏一个边框）。
+async function listWindows() {
+  const base = await wmctrlWindows()
+  const out = []
+  for (const w of base) {
+    const gi = await xwininfoWindow(w.id)
+    if (gi) out.push({ id: w.id, desktop: w.desktop, pid: w.pid, x: gi.x, y: gi.y, w: gi.w, h: gi.h, title: w.title, overrideRedirect: gi.overrideRedirect })
+    else out.push({ ...w, overrideRedirect: false })
+  }
+  return out
+}
+
+function selectorFromInput(sel) {
+  if (sel === undefined || sel === null) return null
+  if (typeof sel === 'object') return sel
+  const s = String(sel).trim()
+  if (!s) return null
+  if (s === 'focused' || s === 'active') return { focused: true }
+  if (/^0x[0-9a-fA-F]+$/.test(s)) return { id: s }
+  const pid = s.match(/^pid:(\d+)$/)
+  if (pid) return { pid: Number(pid[1]) }
+  const title = s.match(/^title:(.*)$/s)
+  if (title) return { title: title[1] }
+  if (s.startsWith('{')) return JSON.parse(s)
+  return { title: s }
+}
+
+function sameWindow(idA, idB) { return Number(idA) === Number(idB) }
+
+async function findWindow(sel, wins) {
+  const q = selectorFromInput(sel)
+  if (!q) throw new Error('no window selector (use an id, a title regex, pid:N, or focused)')
+  const list = wins || await listWindows()
+  let w
+  if (q.focused) {
+    const r = await xrun('xdotool', ['getactivewindow'], { timeout: 4000 })
+    if (r.ok) {
+      const n = Number(r.stdout.trim())
+      w = list.find(x => Number(x.id) === n)
+      if (!w) {
+        const gi = await xwininfoWindow(n)
+        if (gi) w = { id: '0x' + n.toString(16), desktop: -1, pid: 0, x: gi.x, y: gi.y, w: gi.w, h: gi.h, title: '', overrideRedirect: gi.overrideRedirect }
+      }
+    }
+  } else if (q.id !== undefined) {
+    w = list.find(x => sameWindow(x.id, q.id))
+  } else if (q.pid !== undefined) {
+    w = list.find(x => x.pid === Number(q.pid))
+  } else if (q.title !== undefined || q.regex !== undefined) {
+    const src = q.title !== undefined ? q.title : q.regex
+    let re
+    try { re = new RegExp(src, 'i') } catch (e) { throw new Error('invalid window title regex: ' + src) }
+    w = list.find(x => re.test(x.title))
+  } else {
+    throw new Error('unsupported window selector: ' + JSON.stringify(q))
+  }
+  if (!w) throw new Error('window not found: ' + (typeof sel === 'string' ? sel : JSON.stringify(sel)))
+  return w
+}
+
+// ───────────────────────── 坐标换算 ─────────────────────────
+function pickNumber(s, names) { return fd(s, names) }
+
+function resolvePointFrom(s, keys, win, coord, scale) {
+  // keys: { wx: [..], wy: [..], cx: [..], cy: [..], x: [..], y: [..] }
+  const wx = pickNumber(s, keys.wx), wy = pickNumber(s, keys.wy)
+  const cx = pickNumber(s, keys.cx), cy = pickNumber(s, keys.cy)
+  const x = pickNumber(s, keys.x), y = pickNumber(s, keys.y)
+  if (wx !== undefined || wy !== undefined) {
+    if (!win) throw new Error('window-relative coords (wx/wy) need a window selector')
+    if (wx === undefined || wy === undefined) throw new Error('wx and wy must both be given')
+    return { x: round(win.x + num(wx, 0)), y: round(win.y + num(wy, 0)), space: 'window' }
+  }
+  if (cx !== undefined || cy !== undefined) {
+    if (!win) throw new Error('window fraction coords (cx/cy) need a window selector')
+    if (cx === undefined || cy === undefined) throw new Error('cx and cy must both be given')
+    return { x: round(win.x + win.w * num(cx, 0)), y: round(win.y + win.h * num(cy, 0)), space: 'fraction' }
+  }
+  if (x === undefined && y === undefined) return null
+  if (x === undefined || y === undefined) throw new Error('x and y must both be given')
+  if (coord === 'window') {
+    if (!win) throw new Error('coord=window needs a window selector')
+    return { x: round(win.x + num(x, 0)), y: round(win.y + num(y, 0)), space: 'window' }
+  }
+  if (coord === 'logical') return { x: round(num(x, 0) * scale), y: round(num(y, 0) * scale), space: 'logical' }
+  return { x: round(num(x, 0)), y: round(num(y, 0)), space: 'root' }
+}
+
+const POINT_KEYS = { wx: ['wx'], wy: ['wy'], cx: ['cx'], cy: ['cy'], x: ['x'], y: ['y'] }
+const FROM_KEYS = { wx: ['fromWx'], wy: ['fromWy'], cx: ['fromCx'], cy: ['fromCy'], x: ['fromX', 'x1'], y: ['fromY', 'y1'] }
+const TO_KEYS = { wx: ['toWx'], wy: ['toWy'], cx: ['toCx'], cy: ['toCy'], x: ['toX', 'x2'], y: ['toY', 'y2'] }
+
+// ───────────────────────── 截图 / 差异 ─────────────────────────
+function parseCrop(v) {
+  let parts
+  if (Array.isArray(v)) parts = v.map(Number)
+  else if (typeof v === 'string' && v.trim().startsWith('[')) parts = JSON.parse(v).map(Number)
+  else if (typeof v === 'string') parts = v.split(',').map(Number)
+  else if (v && typeof v === 'object') return { x: num(v.x, 0), y: num(v.y, 0), w: num(v.w, 0), h: num(v.h, 0) }
+  if (!parts || parts.length !== 4 || parts.some(n => !Number.isFinite(n))) throw new Error('crop must be x,y,w,h')
+  return { x: parts[0], y: parts[1], w: parts[2], h: parts[3] }
+}
+
+function intersectRect(r, b) {
+  const x = Math.max(r.x, b.x), y = Math.max(r.y, b.y)
+  const x2 = Math.min(r.x + r.w, b.x + b.w), y2 = Math.min(r.y + r.h, b.y + b.h)
+  if (x2 <= x || y2 <= y) throw new Error('rect is outside the display: ' + JSON.stringify(r))
+  return { x, y, w: x2 - x, h: y2 - y }
+}
+
+async function rootScreenshot(out) {
+  fs.mkdirSync(path.dirname(out), { recursive: true })
+  const r = await xrun('import', ['-window', 'root', out], { timeout: 30000 })
+  if (!r.ok) throw new Error('import failed: ' + (r.stderr || r.stdout))
+  return out
+}
+
+async function captureShot({ windowSel, crop, out }) {
+  const bounds = await displayBounds()
+  let win = null, rect = null
+  if (windowSel !== undefined && windowSel !== null) {
+    win = await findWindow(windowSel)
+    rect = { x: win.x, y: win.y, w: win.w, h: win.h }
+  }
+  if (crop !== undefined && crop !== null) {
+    if (win) throw new Error('use either window or crop, not both')
+    rect = crop
+  }
+  let meta
+  if (!rect) {
+    // 全屏：root 直接截图
+    await rootScreenshot(out)
+    meta = { x: 0, y: 0, w: bounds.w, h: bounds.h }
+  } else {
+    const r = intersectRect(rect, { x: 0, y: 0, w: bounds.w, h: bounds.h })
+    fs.mkdirSync(path.dirname(out), { recursive: true })
+    const tmp = path.join(os.tmpdir(), `vdesk-shot-${process.pid}-${Date.now()}.png`)
+    await rootScreenshot(tmp)
+    const cr = await xrun('convert', [tmp, '-crop', `${r.w}x${r.h}+${r.x}+${r.y}`, '+repage', out], { timeout: 30000 })
+    try { fs.rmSync(tmp, { force: true }) } catch {}
+    if (!cr.ok) throw new Error('crop failed: ' + (cr.stderr || cr.stdout))
+    meta = r
+  }
+  const dpi = await getDpi()
+  const scale = dpi && dpi.x ? Number((dpi.x / 96).toFixed(4)) : null
+  return {
+    path: path.resolve(out),
+    x: meta.x, y: meta.y, w: meta.w, h: meta.h,
+    display: DISPLAY,
+    dpi: dpi ? (dpi.x === dpi.y ? dpi.x : [dpi.x, dpi.y]) : null,
+    scale,
+    window: win ? { id: win.id, title: win.title } : null,
+    source: 'root',
+  }
+}
+
+async function normalizePng(src, dst) {
+  const r = await xrun('convert', [src, '-alpha', 'off', '-type', 'TrueColor', '-depth', '8', 'PNG24:' + dst], { timeout: 30000 })
+  if (!r.ok) throw new Error('convert failed: ' + (r.stderr || r.stdout))
+}
+
+async function identifySize(file) {
+  const r = await xrun('identify', ['-format', '%w %h', file], { timeout: 20000 })
+  if (!r.ok) throw new Error('identify failed: ' + (r.stderr || r.stdout))
+  const [w, h] = r.stdout.trim().split(/\s+/).map(Number)
+  return { w, h }
+}
+
+async function imageDiff(before, after, threshold = 0) {
+  for (const f of [before, after]) if (!fs.existsSync(f)) throw new Error('image not found: ' + f)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vdesk-diff-'))
+  try {
+    const a = path.join(dir, 'a.png'), b = path.join(dir, 'b.png')
+    await normalizePng(before, a)
+    await normalizePng(after, b)
+    const s1 = await identifySize(a), s2 = await identifySize(b)
+    if (s1.w !== s2.w || s1.h !== s2.h) throw new Error(`image sizes differ: ${s1.w}x${s1.h} vs ${s2.w}x${s2.h}`)
+    const T = String(num(threshold, 0))
+    const cnt = await xrun('convert', [a, b, '-compose', 'difference', '-composite', '-colorspace', 'gray', '-threshold', T, '-format', '%[fx:round(mean*w*h)]', 'info:'], { timeout: 30000 })
+    if (!cnt.ok) throw new Error('convert failed: ' + (cnt.stderr || cnt.stdout))
+    const pixels = Number(cnt.stdout.trim())
+    let bbox = null
+    if (pixels > 0) {
+      const bb = await xrun('convert', [a, b, '-compose', 'difference', '-composite', '-colorspace', 'gray', '-threshold', T, '-trim', '-format', '%wx%h%O', 'info:'], { timeout: 30000 })
+      const m = bb.ok ? bb.stdout.trim().match(/^(\d+)x(\d+)([+-]\d+)([+-]\d+)$/) : null
+      if (m) bbox = { x: Number(m[3]), y: Number(m[4]), w: Number(m[1]), h: Number(m[2]) }
+    }
+    const total = s1.w * s1.h
+    return { changed: pixels > 0, pixels, total, ratio: total ? pixels / total : 0, bbox, threshold: num(threshold, 0) }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+// ───────────────────────── 等待条件 ─────────────────────────
+function regexOf(v) {
+  try { return new RegExp(String(v), 'i') } catch { throw new Error('invalid regex: ' + v) }
+}
+
+async function waitCondition(cond) {
+  if (!cond || typeof cond !== 'object' || Array.isArray(cond)) throw new Error('wait condition must be a JSON object')
+  const timeoutMs = num(cond.timeoutMs, 8000)
+  const intervalMs = num(cond.intervalMs, 150)
+  const start = Date.now()
+  const deadline = start + timeoutMs
+  let titleWatch = null, pixelWatch = null
+  const cleanup = () => { if (pixelWatch) { try { fs.rmSync(pixelWatch.dir, { recursive: true, force: true }) } catch {} pixelWatch = null } }
+
+  if (cond.titleChange !== undefined) {
+    const tc = cond.titleChange
+    const sel = (tc && typeof tc === 'object' && tc.window !== undefined) ? tc.window : tc
+    if (!sel) throw new Error('titleChange needs a window selector')
+    const w = await findWindow(sel)
+    // watch the resolved window id, not the selector: a title regex stops matching once
+    // the title changes, which would turn the wait into a timeout.
+    titleWatch = { id: w.id, baseline: w.title, last: w.title }
+  }
+
+  if (cond.pixelChange !== undefined) {
+    const pc = cond.pixelChange === true ? {} : cond.pixelChange
+    const bounds = await displayBounds()
+    let rect = null
+    if (pc && (pc.x !== undefined || pc.y !== undefined || pc.w !== undefined || pc.h !== undefined)) {
+      rect = intersectRect({ x: num(pc.x, 0), y: num(pc.y, 0), w: num(pc.w, bounds.w), h: num(pc.h, bounds.h) }, { x: 0, y: 0, w: bounds.w, h: bounds.h })
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vdesk-wait-'))
+    const base = path.join(dir, 'base.png')
+    await captureShot({ crop: rect, out: base })
+    pixelWatch = { dir, base, rect, threshold: num(pc && pc.threshold, 0), last: null }
+  }
+
+  const check = async () => {
+    if (cond.window !== undefined) {
+      const re = regexOf(cond.window)
+      const wins = await wmctrlWindows()
+      if (!wins.some(w => re.test(w.title))) return false
+    }
+    if (cond.windowGone !== undefined) {
+      const re = regexOf(cond.windowGone)
+      const wins = await wmctrlWindows()
+      if (wins.some(w => re.test(w.title))) return false
+    }
+    if (cond.windowId !== undefined) {
+      const wins = await wmctrlWindows()
+      if (!wins.some(w => sameWindow(w.id, cond.windowId))) return false
+    }
+    if (cond.windowIdGone !== undefined) {
+      const wins = await wmctrlWindows()
+      if (wins.some(w => sameWindow(w.id, cond.windowIdGone))) return false
+    }
+    if (titleWatch) {
+      let w = null
+      try { w = (await listWindows()).find(x => sameWindow(x.id, titleWatch.id)) || null } catch {}
+      if (!w) return false
+      titleWatch.last = w.title
+      if (w.title === titleWatch.baseline) return false
+    }
+    if (pixelWatch) {
+      const cur = path.join(pixelWatch.dir, 'cur.png')
+      await captureShot({ crop: pixelWatch.rect, out: cur })
+      const d = await imageDiff(pixelWatch.base, cur, 0)
+      pixelWatch.last = d
+      if (!d.changed) return false
+      if (pixelWatch.threshold > 0 && d.ratio < pixelWatch.threshold) return false
+    }
+    return true
+  }
+
+  try {
+    while (true) {
+      if (await check()) {
+        const detail = {}
+        if (titleWatch) detail.title = { from: titleWatch.baseline, to: titleWatch.last }
+        if (pixelWatch) detail.diff = pixelWatch.last
+        return { ok: true, waitedMs: Date.now() - start, condition: cond, ...detail }
+      }
+      if (Date.now() >= deadline) {
+        const detail = {}
+        if (titleWatch) detail.title = { from: titleWatch.baseline, to: titleWatch.last }
+        if (pixelWatch) detail.diff = pixelWatch.last
+        return { ok: false, timedOut: true, waitedMs: Date.now() - start, condition: cond, ...detail }
+      }
+      await sleep(Math.min(intervalMs, Math.max(10, deadline - Date.now())))
+    }
+  } finally {
+    cleanup()
+  }
+}
+
+// ───────────────────────── 命令：start / status / stop ─────────────────────────
 async function cmdStart(args) {
   const st0 = loadState()
+  const dpiIdx = args.indexOf('--dpi')
+  const dpiWanted = dpiIdx >= 0 ? Number(args[dpiIdx + 1]) : null
   const sizeArg = args.find(a => /^\d+x\d+$/.test(a)) || `${st0.width ?? 1920}x${st0.height ?? 1080}`
   const [w, h] = sizeArg.split('x').map(Number)
   let st = st0
   if (!(await displayAlive())) {
-    const xvfbPid = spawnDetached('Xvfb', [DISPLAY, '-screen', '0', `${w}x${h}x24`, '-nolisten', 'tcp'])
+    const xargs = ['-screen', '0', `${w}x${h}x24`, '-nolisten', 'tcp']
+    if (dpiWanted) xargs.push('-dpi', String(dpiWanted))
+    const xvfbPid = spawnDetached('Xvfb', [DISPLAY, ...xargs])
     const up = await waitFor(displayAlive, 8000)
     if (!up) throw new Error('Xvfb failed to start on ' + DISPLAY)
     st = { display: DISPLAY, width: w, height: h, xvfbPid }
@@ -146,24 +526,44 @@ async function cmdStart(args) {
     st = { ...st, display: DISPLAY, width: actual?.w ?? w, height: actual?.h ?? h }
     const xvfb = findProcesses(isXvfbProc)[0]
     if (xvfb) st.xvfbPid = xvfb
+    if (dpiWanted) {
+      const r = await xrun('xrandr', ['--dpi', String(dpiWanted)])
+      if (!r.ok) throw new Error('xrandr --dpi failed: ' + r.stderr)
+    }
   }
+  const dpi = await getDpi()
+  st.dpi = dpi ? (dpi.x === dpi.y ? dpi.x : [dpi.x, dpi.y]) : null
   st.openboxPid = await ensureOpenbox()
   saveState(st)
   if (args.includes('--vnc')) st.vncPid = await startPreview()
   saveState(st)
-  console.log(`vdesk ready: display ${DISPLAY} ${st.width}x${st.height} (xvfb pid ${st.xvfbPid ?? 'external'}, openbox ${st.openboxPid})`)
+  console.log(`vdesk ready: display ${DISPLAY} ${st.width}x${st.height} dpi ${st.dpi ?? 'unknown'} (xvfb pid ${st.xvfbPid ?? 'external'}, openbox ${st.openboxPid})`)
 }
 
 async function cmdStatus() {
   const alive = await displayAlive()
   const st = loadState()
-  const info = { display: DISPLAY, alive, size: st.width && st.height ? `${st.width}x${st.height}` : null, openbox: null, vnc: null }
+  const info = {
+    display: DISPLAY, alive,
+    size: st.width && st.height ? `${st.width}x${st.height}` : null,
+    dpi: null, xftDpi: null, scale: null,
+    xvfb: null, openbox: null, vnc: null, wine: null,
+  }
   if (alive) {
     const cur = await currentSize()
     if (cur) info.size = `${cur.w}x${cur.h}`
+    const dpi = await getDpi()
+    if (dpi) {
+      info.dpi = dpi.x === dpi.y ? dpi.x : [dpi.x, dpi.y]
+      info.scale = Number((dpi.x / 96).toFixed(4))
+    }
+    info.xftDpi = await getXftDpi()
+    info.xvfb = findProcesses(isXvfbProc)[0] ?? null
     info.openbox = findProcesses(isOpenboxProc)[0] ?? null
   }
   const vp = await vncPid(); if (vp) info.vnc = `127.0.0.1:${VNC_PORT}`
+  const winePrefix = process.env.WINEPREFIX || path.join(process.env.HOME || '', '.wine')
+  if (fs.existsSync(path.join(winePrefix, 'user.reg'))) info.wine = { prefix: winePrefix, logPixels: readWineLogPixels() }
   console.log(JSON.stringify(info, null, 2))
 }
 
@@ -181,6 +581,7 @@ async function cmdStop() {
   console.log(`vdesk stopped (${targets.length} process${targets.length === 1 ? '' : 'es'})`)
 }
 
+// ───────────────────────── 命令：launch ─────────────────────────
 // —— Chromium 系浏览器：默认注入独立 --user-data-dir ——
 // 不注入的话，同一 user-data-dir 的已有实例（可能开在人类 :0 上）会通过 SingletonLock 接管这次启动：
 // 新进程退出、窗口直接开在对方屏幕上（实测：在 :99 用 :98 上的 profile 启动，窗口出现在 :98）。
@@ -236,10 +637,19 @@ async function recycleWindowlessInstance(profile) {
 
 async function cmdLaunch(args) {
   const sep = args.indexOf('--')
+  const optPart = sep >= 0 ? args.slice(0, sep) : []
   const argv = args.slice(sep >= 0 ? sep + 1 : 0)
-  if (argv.length === 0) throw new Error('usage: vdesk launch -- <program> [args...]')
-  const cwdIdx = args.indexOf('--cwd')
-  const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : undefined
+  if (argv.length === 0) throw new Error('usage: vdesk launch [--cwd DIR] [--env K=V]... -- <program> [args...]')
+  const cwdIdx = optPart.indexOf('--cwd')
+  const cwd = cwdIdx >= 0 ? optPart[cwdIdx + 1] : undefined
+  const env = {}
+  for (let i = 0; i < optPart.length; i++) {
+    if (optPart[i] === '--env' && optPart[i + 1]) {
+      const kv = optPart[i + 1]
+      const eq = kv.indexOf('=')
+      if (eq > 0) env[kv.slice(0, eq)] = kv.slice(eq + 1)
+    }
+  }
   // Chromium 系浏览器默认注入按 display+浏览器 隔离的 user-data-dir；显式给了就尊重用户的。
   const outArgv = argv.slice()
   let injectedProfile = null
@@ -250,7 +660,7 @@ async function cmdLaunch(args) {
     await recycleWindowlessInstance(injectedProfile)
     outArgv.push(`--user-data-dir=${injectedProfile}`)
   }
-  const child = spawn(outArgv[0], outArgv.slice(1), { detached: true, stdio: 'ignore', env: envWithDisplay(), cwd })
+  const child = spawn(outArgv[0], outArgv.slice(1), { detached: true, stdio: 'ignore', env: envWithDisplay(env), cwd })
   // spawn 的失败是异步事件（ENOENT/EACCES）：必须等它，否则会以未处理 error 事件崩掉，
   // 还会先打印一行没有 pid 的 JSON。
   await new Promise((resolve, reject) => {
@@ -258,80 +668,396 @@ async function cmdLaunch(args) {
     child.once('spawn', resolve)
   })
   child.unref()
-  console.log(JSON.stringify({ pid: child.pid, argv: outArgv, display: DISPLAY, profile: injectedProfile }))
+  console.log(JSON.stringify({ pid: child.pid, argv: outArgv, display: DISPLAY, profile: injectedProfile, env: Object.keys(env).length ? env : undefined }))
 }
 
 async function cmdWindows() {
-  const r = await xrun('wmctrl', ['-lGp'])
-  if (!r.ok) throw new Error('wmctrl failed: ' + r.stderr)
-  const list = []
-  for (const line of r.stdout.split('\n')) {
-    const s = line.trim(); if (!s) continue
-    const m = s.match(/^(0x[0-9a-fA-F]+)\s+(-?\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/)
-    if (!m) continue
-    list.push({ id: m[1], desktop: Number(m[2]), pid: Number(m[3]), x: Number(m[4]), y: Number(m[5]), w: Number(m[6]), h: Number(m[7]), title: m[9] || '' })
-  }
+  const list = await listWindows()
   console.log(JSON.stringify(list, null, 2))
 }
 
+// ───────────────────────── 命令：shot ─────────────────────────
 async function cmdShot(args) {
-  const wi = args.indexOf('--window'); const windowId = wi >= 0 ? args[wi + 1] : null
-  const oi = args.indexOf('--out'); const out = oi >= 0 ? args[oi + 1] : path.join(SHOT_DIR, `shot-${Date.now()}.png`)
-  fs.mkdirSync(path.dirname(out), { recursive: true })
-  const r = await xrun('import', ['-window', windowId || 'root', out], { timeout: 30000 })
-  if (!r.ok) throw new Error('import failed: ' + (r.stderr || r.stdout))
-  console.log(out)
+  const windowSel = flagValue(args, '--window')
+  const cropArg = flagValue(args, '--crop')
+  const json = hasFlag(args, '--json')
+  const oi = args.indexOf('--out')
+  const out = oi >= 0 ? args[oi + 1] : path.join(SHOT_DIR, `shot-${Date.now()}.png`)
+  const meta = await captureShot({ windowSel, crop: cropArg !== undefined ? parseCrop(cropArg) : null, out })
+  console.log(json ? JSON.stringify(meta, null, 2) : meta.path)
 }
 
-function num(v, d) { const n = Number(v); return Number.isFinite(n) ? n : d }
+// ───────────────────────── 命令：diff ─────────────────────────
+async function cmdDiff(args) {
+  const before = flagValue(args, '--before')
+  const after = flagValue(args, '--after')
+  const threshold = flagValue(args, '--threshold')
+  if (!before || !after) throw new Error('usage: vdesk diff --before A.png --after B.png [--threshold 0.02]')
+  const d = await imageDiff(before, after, threshold === undefined ? 0 : Number(threshold))
+  console.log(JSON.stringify({ ok: true, before, after, ...d }, null, 2))
+}
 
+// ───────────────────────── 命令：wait ─────────────────────────
+async function cmdWait(args) {
+  const payload = JSON.parse(args.join(' '))
+  const r = await waitCondition(payload)
+  console.log(JSON.stringify(r, null, 2))
+}
+
+// ───────────────────────── 命令：act ─────────────────────────
 async function cmdAct(args) {
-  let steps
-  if (args[0] === '--json') steps = JSON.parse(args[1])
-  else steps = JSON.parse(args.join(' '))
+  let traceFlag = null
+  const rest = []
+  for (const a of args) {
+    if (a === '--trace') traceFlag = true
+    else if (a === '--no-trace') traceFlag = false
+    else rest.push(a)
+  }
+  let payload
+  if (rest[0] === '--json') payload = JSON.parse(rest[1])
+  else payload = JSON.parse(rest.join(' '))
+  if (payload === null || typeof payload !== 'object') throw new Error('act payload must be a JSON array or object')
+  const payloadObj = Array.isArray(payload) ? {} : payload
+  const steps = Array.isArray(payload) ? payload : payload.steps
   if (!Array.isArray(steps)) throw new Error('steps must be a JSON array')
+  const trace = traceFlag !== null ? traceFlag : payloadObj.trace !== false
+  const coord = payloadObj.coord || 'root'
+  if (!['root', 'window', 'logical'].includes(coord)) throw new Error('coord must be root, window or logical')
+  const baseWin = payloadObj.window !== undefined && payloadObj.window !== null ? await findWindow(payloadObj.window) : null
+  const dpi = await getDpi()
+  const scale = dpi && dpi.x ? dpi.x / 96 : 1
   const done = []
+  const startedAt = new Date().toISOString()
+  let traceDir = null
+  if (trace) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    traceDir = path.join(TRACE_DIR, stamp)
+    fs.mkdirSync(traceDir, { recursive: true })
+    try { await rootScreenshot(path.join(traceDir, 'before.png')) } catch { /* display may be down */ }
+  }
+
   for (const s of steps) {
     const a = s.action
-    let r
-    if (a === 'move') {
-      r = await xrun('xdotool', ['mousemove', String(num(s.x, 0)), String(num(s.y, 0))])
-    } else if (a === 'click' || a === 'dblclick' || a === 'rightclick') {
-      const button = a === 'rightclick' ? 3 : num(s.button, 1)
-      if (s.x !== undefined && s.y !== undefined) {
-        r = await xrun('xdotool', ['mousemove', String(num(s.x, 0)), String(num(s.y, 0))])
-        if (!r.ok) { done.push({ action: a, ok: false, out: r.stderr }); break }
+    let r, extra = {}
+    try {
+      const ctx = { win: baseWin, coord, scale }
+      if (s.window !== undefined && s.window !== null) ctx.win = await findWindow(s.window)
+
+      if (a === 'move') {
+        const p = resolvePointFrom(s, POINT_KEYS, ctx.win, coord, scale) || { x: 0, y: 0 }
+        r = await xrun('xdotool', ['mousemove', String(p.x), String(p.y)])
+        extra.at = [p.x, p.y]
+      } else if (a === 'click' || a === 'dblclick' || a === 'rightclick') {
+        const button = a === 'rightclick' ? 3 : num(s.button, 1)
+        const count = a === 'dblclick' ? 2 : num(s.count, 1)
+        const p = resolvePointFrom(s, POINT_KEYS, ctx.win, coord, scale)
+        if (p) {
+          r = await xrun('xdotool', ['mousemove', String(p.x), String(p.y)])
+          extra.at = [p.x, p.y]
+        } else r = { ok: true }
+        if (r.ok) r = await xrun('xdotool', ['click', '--repeat', String(count), '--delay', String(num(s.delay, 80)), String(button)])
+      } else if (a === 'type') {
+        r = await xrun('xdotool', ['type', '--delay', String(num(s.delay, 12)), '--', String(s.text ?? '')])
+      } else if (a === 'key') {
+        const keys = Array.isArray(s.keys) ? s.keys : String(s.keys ?? s.key ?? '').split(/\s+/).filter(Boolean)
+        r = await xrun('xdotool', ['key', '--clearmodifiers', ...keys])
+      } else if (a === 'drag') {
+        const button = num(s.button, 1)
+        const from = resolvePointFrom(s, FROM_KEYS, ctx.win, coord, scale) || { x: 0, y: 0 }
+        const to = resolvePointFrom(s, TO_KEYS, ctx.win, coord, scale) || { x: 0, y: 0 }
+        r = await xrun('xdotool', ['mousemove', String(from.x), String(from.y), 'mousedown', String(button), 'mousemove', String(to.x), String(to.y), 'mouseup', String(button)])
+        extra.at = [from.x, from.y]; extra.to = [to.x, to.y]
+      } else if (a === 'scroll') {
+        const dir = s.direction === 'up' ? 4 : 5
+        const n = num(s.amount, 3)
+        const p = resolvePointFrom(s, POINT_KEYS, ctx.win, coord, scale)
+        if (p) { r = await xrun('xdotool', ['mousemove', String(p.x), String(p.y)]); extra.at = [p.x, p.y] } else r = { ok: true }
+        if (r.ok) r = await xrun('xdotool', ['click', '--repeat', String(n), '--delay', String(num(s.delay, 40)), String(dir)])
+      } else if (a === 'sleep') {
+        await sleep(num(s.ms, 300)); r = { ok: true, stdout: '', stderr: '' }
+      } else if (a === 'focus' || a === 'windowclose') {
+        let wid = s.windowId ?? s.id
+        if (wid === undefined && ctx.win) wid = ctx.win.id
+        if (wid === undefined && s.window !== undefined) wid = (await findWindow(s.window)).id
+        if (wid === undefined) throw new Error(a + ' needs windowId/window')
+        const widStr = String(wid)
+        r = a === 'focus'
+          ? await xrun('xdotool', ['windowactivate', '--sync', widStr])
+          : await xrun('xdotool', ['windowclose', widStr])
+      } else if (a === 'paste') {
+        r = await pasteText(String(s.text ?? ''), { enter: !!s.enter, delay: num(s.delay, 50) })
+      } else {
+        throw new Error('unknown action: ' + a)
       }
-      const count = a === 'dblclick' ? 2 : num(s.count, 1)
-      r = await xrun('xdotool', ['click', '--repeat', String(count), '--delay', String(num(s.delay, 80)), String(button)])
-    } else if (a === 'type') {
-      r = await xrun('xdotool', ['type', '--delay', String(num(s.delay, 12)), '--', String(s.text ?? '')])
-    } else if (a === 'key') {
-      const keys = Array.isArray(s.keys) ? s.keys : String(s.keys ?? s.key ?? '').split(/\s+/).filter(Boolean)
-      r = await xrun('xdotool', ['key', '--clearmodifiers', ...keys])
-    } else if (a === 'drag') {
-      r = await xrun('xdotool', ['mousemove', String(num(s.fromX ?? s.x1, 0)), String(num(s.fromY ?? s.y1, 0)), 'mousedown', String(num(s.button, 1)), 'mousemove', String(num(s.toX ?? s.x2, 0)), String(num(s.toY ?? s.y2, 0)), 'mouseup', String(num(s.button, 1))])
-    } else if (a === 'scroll') {
-      const dir = s.direction === 'up' ? 4 : 5
-      const n = num(s.amount, 3)
-      const cmd = ['click', '--repeat', String(n), '--delay', String(num(s.delay, 40)), String(dir)]
-      r = await xrun('xdotool', cmd)
-    } else if (a === 'sleep') {
-      await sleep(num(s.ms, 300)); r = { ok: true, stdout: '' }
-    } else if (a === 'focus') {
-      r = await xrun('xdotool', ['windowactivate', '--sync', String(s.windowId ?? s.id)])
-    } else if (a === 'windowclose') {
-      r = await xrun('xdotool', ['windowclose', String(s.windowId ?? s.id)])
-    } else {
-      throw new Error('unknown action: ' + a)
+    } catch (e) {
+      r = { ok: false, stderr: String(e && e.message ? e.message : e) }
     }
-    done.push({ action: a, ok: r.ok, ...(r.ok ? {} : { error: r.stderr.trim().slice(0, 300) }) })
-    if (!r.ok) break
+
+    if (!r.ok) {
+      done.push({ action: a, ok: false, ...extra, error: String(r.stderr || '').trim().slice(0, 300) })
+      break
+    }
+    if (s.waitFor) {
+      const wr = await waitCondition(s.waitFor)
+      if (!wr.ok) {
+        done.push({ action: a, ok: false, ...extra, error: 'waitFor timed out' })
+        break
+      }
+      extra.wait = { waitedMs: wr.waitedMs }
+    }
+    done.push({ action: a, ok: true, ...extra })
     await sleep(num(s.afterMs, 60))
   }
-  console.log(JSON.stringify({ display: DISPLAY, steps: done }, null, 2))
+
+  if (traceDir) {
+    try { await rootScreenshot(path.join(traceDir, 'after.png')) } catch { /* display may be down */ }
+    fs.writeFileSync(path.join(traceDir, 'steps.json'), JSON.stringify({
+      startedAt, finishedAt: new Date().toISOString(),
+      display: DISPLAY, coord, window: baseWin ? { id: baseWin.id, title: baseWin.title } : null,
+      steps, results: done,
+    }, null, 2))
+  }
+  console.log(JSON.stringify({ display: DISPLAY, steps: done, ...(traceDir ? { trace: traceDir } : {}) }, null, 2))
 }
 
+// ───────────────────────── 命令：paste ─────────────────────────
+function xclipSet(text) {
+  return new Promise((resolve, reject) => {
+    const p = spawn('xclip', ['-selection', 'clipboard'], { env: envWithDisplay(), stdio: ['pipe', 'ignore', 'ignore'], detached: true })
+    let settled = false
+    const finish = (fn, v) => { if (!settled) { settled = true; fn(v) } }
+    p.on('error', reject)
+    // xclip forks a daemon that keeps owning the X selection after reading stdin;
+    // it never exits on its own, so waiting for "close" would hang. A non-zero exit
+    // (e.g. no DISPLAY) is still reported; otherwise consider it set after a short wait.
+    // stderr must be ignored: a piped stderr stream keeps the event loop alive after unref().
+    p.on('exit', code => { if (code) finish(reject, new Error('xclip failed: exit ' + code)) })
+    p.stdin.end(text)
+    p.unref()
+    setTimeout(() => finish(resolve), 250)
+  })
+}
+
+async function pasteText(text, opts = {}) {
+  await xclipSet(text)
+  await sleep(num(opts.delay, 80))
+  let r = await xrun('xdotool', ['key', '--clearmodifiers', 'ctrl+v'])
+  if (r.ok && opts.enter) r = await xrun('xdotool', ['key', '--clearmodifiers', 'Return'])
+  return r
+}
+
+async function cmdPaste(args) {
+  const windowSel = flagValue(args, '--window')
+  const delay = flagValue(args, '--delay')
+  const textOpt = flagValue(args, '--text')
+  const enter = hasFlag(args, '--enter')
+  let text = textOpt
+  if (text === undefined) {
+    const skip = new Set(['--window', '--delay', '--text'])
+    const rest = []
+    for (let i = 0; i < args.length; i++) {
+      if (skip.has(args[i])) { i++; continue }
+      if (args[i] === '--enter') continue
+      rest.push(args[i])
+    }
+    text = rest.join(' ')
+  }
+  if (windowSel) {
+    const w = await findWindow(windowSel)
+    await xrun('xdotool', ['windowactivate', '--sync', String(w.id)])
+    await sleep(120)
+  }
+  const r = await pasteText(text, { enter, delay: num(delay, 80) })
+  if (!r.ok) throw new Error('paste failed: ' + (r.stderr || ''))
+  console.log(JSON.stringify({ ok: true, chars: [...text].length, display: DISPLAY, enter }))
+}
+
+// ───────────────────────── 命令：window 管理 ─────────────────────────
+async function cmdWindow(args) {
+  const sel = flagValue(args, '--window')
+  if (!sel) throw new Error('usage: vdesk window --window <sel> [--move x,y] [--resize w,h] [--maximize] [--activate]')
+  const w = await findWindow(sel)
+  const id = w.id
+  if (hasFlag(args, '--activate')) {
+    const r = await xrun('xdotool', ['windowactivate', '--sync', id])
+    if (!r.ok) throw new Error('activate failed: ' + r.stderr)
+  }
+  const mv = flagValue(args, '--move')
+  if (mv) {
+    const [x, y] = String(mv).split(',').map(Number)
+    if (![x, y].every(Number.isFinite)) throw new Error('--move must be x,y')
+    const r = await xrun('xdotool', ['windowmove', id, String(x), String(y)])
+    if (!r.ok) throw new Error('move failed: ' + r.stderr)
+  }
+  const rs = flagValue(args, '--resize')
+  if (rs) {
+    const [ww, hh] = String(rs).split(',').map(Number)
+    if (![ww, hh].every(Number.isFinite)) throw new Error('--resize must be w,h')
+    const r = await xrun('xdotool', ['windowsize', id, String(ww), String(hh)])
+    if (!r.ok) throw new Error('resize failed: ' + r.stderr)
+  }
+  if (hasFlag(args, '--maximize')) {
+    const r = await xrun('wmctrl', ['-i', '-r', id, '-b', 'add,maximized_vert,maximized_horz'])
+    if (!r.ok) throw new Error('maximize failed: ' + r.stderr)
+  }
+  await sleep(200)
+  const list = await listWindows()
+  const after = list.find(x => sameWindow(x.id, id))
+  console.log(JSON.stringify({ ok: true, id, geometry: after ? { x: after.x, y: after.y, w: after.w, h: after.h } : null }, null, 2))
+}
+
+// ───────────────────────── 命令：AT-SPI / OCR 语义层 ─────────────────────────
+async function runAtspi(helperArgs) {
+  const r = await xrun('python3', [ATSPI_HELPER, ...helperArgs], { timeout: 60000 })
+  if (!r.ok) {
+    const msg = (r.stderr || r.stdout || '').trim()
+    throw new Error('atspi helper failed: ' + msg.slice(0, 500))
+  }
+  try { return JSON.parse(r.stdout) } catch { throw new Error('atspi helper returned invalid JSON: ' + r.stdout.slice(0, 300)) }
+}
+
+async function atspiRectFor(windowSel) {
+  if (windowSel !== undefined && windowSel !== null) {
+    const w = await findWindow(windowSel)
+    return { rect: { x: w.x, y: w.y, w: w.w, h: w.h }, title: w.title, window: w }
+  }
+  const bounds = await displayBounds()
+  return { rect: { x: 0, y: 0, w: bounds.w, h: bounds.h }, title: null, window: null }
+}
+
+async function cmdTree(args) {
+  const windowSel = flagValue(args, '--window')
+  const maxDepth = flagValue(args, '--max-depth')
+  const maxNodes = flagValue(args, '--max-nodes')
+  const { rect, title } = await atspiRectFor(windowSel)
+  const titleFilter = (windowSel !== undefined && windowSel !== null) ? ['--title', title ?? ''] : ['--titles-from-wmctrl']
+  const out = await runAtspi(['tree', '--rect', `${rect.x},${rect.y},${rect.w},${rect.h}`,
+    ...titleFilter,
+    ...(maxDepth ? ['--max-depth', String(maxDepth)] : []),
+    ...(maxNodes ? ['--max-nodes', String(maxNodes)] : []),
+    ...(hasFlag(args, '--actions') ? ['--actions'] : []),
+  ])
+  console.log(JSON.stringify(out, null, 2))
+}
+
+async function cmdFind(args) {
+  const windowSel = flagValue(args, '--window')
+  const text = flagValue(args, '--text')
+  const role = flagValue(args, '--role')
+  const limit = flagValue(args, '--limit')
+  const { rect, title } = await atspiRectFor(windowSel)
+  const titleFilter = (windowSel !== undefined && windowSel !== null) ? ['--title', title ?? ''] : ['--titles-from-wmctrl']
+  const out = await runAtspi(['find', '--rect', `${rect.x},${rect.y},${rect.w},${rect.h}`,
+    ...titleFilter,
+    ...(text ? ['--text', text] : []),
+    ...(role ? ['--role', role] : []),
+    ...(limit ? ['--limit', String(limit)] : []),
+    ...(hasFlag(args, '--actions') ? ['--actions'] : []),
+  ])
+  console.log(JSON.stringify(out, null, 2))
+}
+
+async function atspiClickNode(node) {
+  // prefer an accessibility action; fall back to pointer click at node center
+  if (node.actions && node.actions.length > 0) {
+    // action names are localized (e.g. GTK zh_CN reports "点击"): match by keyword, else
+    // take the first action — for a button/leaf that is its primary action.
+    let idx = node.actions.findIndex(x => /click|press|activate|toggle|点击|按下|激活|切换|选择/i.test(x))
+    if (idx < 0) idx = 0
+    const r = await runAtspi(['doaction', '--bus', node.bus, '--path', node.path, '--index', String(idx)])
+    if (r.ok) return { method: 'atspi-action', action: node.actions[idx] }
+  }
+  const cx = round(node.extents[0] + node.extents[2] / 2), cy = round(node.extents[1] + node.extents[3] / 2)
+  await xrun('xdotool', ['mousemove', String(cx), String(cy)])
+  await xrun('xdotool', ['click', '1'])
+  return { method: 'pointer', at: [cx, cy] }
+}
+
+async function ocrShot(opts) {
+  const res = await xrun('tesseract', ['--version'], { timeout: 5000 })
+  if (!res.ok) throw new Error('tesseract is not installed (OCR unavailable)')
+  const out = path.join(os.tmpdir(), `vdesk-ocr-${process.pid}-${Date.now()}.png`)
+  const meta = await captureShot({ windowSel: opts.windowSel, crop: opts.crop, out })
+  // UI text is usually small and sparse: upscale 2x and use psm 11 (sparse text) —
+  // measured to make a 6px xterm line readable where psm 6 produced nothing.
+  const big = out + '.2x.png'
+  const conv = await xrun('convert', [out, '-resize', '200%', big], { timeout: 30000 })
+  if (!conv.ok) { fs.rmSync(out, { force: true }); throw new Error('ocr resize failed: ' + (conv.stderr || conv.stdout).slice(0, 200)) }
+  const r = await xrun('tesseract', [big, 'stdout', '-l', opts.lang || 'chi_sim+eng', '--psm', String(opts.psm || 11), 'tsv'], { timeout: 120000 })
+  fs.rmSync(out, { force: true }); fs.rmSync(big, { force: true })
+  if (!r.ok) throw new Error('tesseract failed: ' + (r.stderr || r.stdout).slice(0, 300))
+  const words = []
+  const SCALE = 2
+  for (const line of r.stdout.split('\n').slice(1)) {
+    const cols = line.split('\t')
+    if (cols.length < 12) continue
+    const level = Number(cols[0])
+    if (level !== 5) continue
+    const text = cols[11]
+    if (!text || !text.trim()) continue
+    const left = Number(cols[6]) / SCALE, top = Number(cols[7]) / SCALE, width = Number(cols[8]) / SCALE, height = Number(cols[9]) / SCALE
+    words.push({
+      text: text.trim(), conf: Number(cols[10]),
+      x: round(meta.x + left), y: round(meta.y + top), w: round(width), h: round(height),
+      center: [round(meta.x + left + width / 2), round(meta.y + top + height / 2)],
+    })
+  }
+  return { meta, words }
+}
+
+async function cmdOcr(args) {
+  const windowSel = flagValue(args, '--window')
+  const text = flagValue(args, '--text')
+  const cropArg = flagValue(args, '--crop')
+  const lang = flagValue(args, '--lang')
+  const { meta, words } = await ocrShot({ windowSel, crop: cropArg ? parseCrop(cropArg) : null, lang })
+  const matches = text ? words.filter(w => w.text.includes(text)) : words
+  console.log(JSON.stringify({ ok: true, meta, text: words.map(w => w.text).join(' '), words: matches }, null, 2))
+}
+
+async function cmdClickText(args) {
+  const windowSel = flagValue(args, '--window')
+  const text = flagValue(args, '--text')
+  const role = flagValue(args, '--role')
+  const noOcr = hasFlag(args, '--no-ocr')
+  const enter = hasFlag(args, '--enter')
+  if (!text) throw new Error('usage: vdesk click-text --text <text> [--window sel] [--role role] [--no-ocr] [--enter]')
+  // 1) AT-SPI
+  let match = null
+  try {
+    const { rect, title } = await atspiRectFor(windowSel)
+    const out = await runAtspi(['find', '--rect', `${rect.x},${rect.y},${rect.w},${rect.h}`,
+      ...(title ? ['--title', title] : ['--titles-from-wmctrl']),
+      '--text', text, ...(role ? ['--role', role] : []), '--limit', '5', '--actions'])
+    if (out.ok && out.matches && out.matches.length > 0) match = out.matches[0]
+  } catch { /* keep going to OCR */ }
+  if (match) {
+    const click = await atspiClickNode(match)
+    if (enter) await xrun('xdotool', ['key', '--clearmodifiers', 'Return'])
+    console.log(JSON.stringify({ ok: true, method: click.method, ...click, node: { role: match.role, name: match.name, extents: match.extents }, text: match.name }, null, 2))
+    return
+  }
+  // 2) OCR fallback
+  if (!noOcr) {
+    try {
+      const { meta, words } = await ocrShot({ windowSel, lang: undefined })
+      const hit = words.find(w => w.text.includes(text))
+      if (hit) {
+        await xrun('xdotool', ['mousemove', String(hit.center[0]), String(hit.center[1])])
+        await xrun('xdotool', ['click', '1'])
+        if (enter) await xrun('xdotool', ['key', '--clearmodifiers', 'Return'])
+        console.log(JSON.stringify({ ok: true, method: 'ocr', at: hit.center, word: hit.text, meta }, null, 2))
+        return
+      }
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: 'no AT-SPI match; OCR fallback failed: ' + (e.message || e) }, null, 2))
+      return
+    }
+  }
+  console.log(JSON.stringify({ ok: false, error: 'text not found: ' + text }, null, 2))
+}
+
+// ───────────────────────── 命令：preview / view ─────────────────────────
 async function cmdPreview(args) {
   if (args.includes('--stop')) { const pid = await stopPreview(); console.log('preview stopped' + (pid ? ` (pid ${pid})` : '')); return }
   const pid = await startPreview()
@@ -347,15 +1073,27 @@ async function cmdView() {
 function usage() {
   console.log(`vdesk — virtual X desktop for AI GUI work (display ${DISPLAY})
 
-  vdesk start [WxH] [--vnc]      start Xvfb + openbox (idempotent)
-  vdesk status                   JSON status
+  vdesk start [WxH] [--dpi N] [--vnc]      start Xvfb + openbox (idempotent)
+  vdesk status                   JSON status (size, dpi, xftDpi, scale, wine LogPixels)
   vdesk stop                     stop Xvfb/openbox/x11vnc
-  vdesk launch -- <argv...>      launch a GUI app on the virtual display
-  vdesk windows                  list windows (JSON)
-  vdesk shot [--window id] [--out file]   screenshot -> prints PNG path
-  vdesk act '<json steps>'       mouse/keyboard actions (move/click/type/key/drag/scroll/sleep/focus)
+  vdesk launch [--cwd DIR] [--env K=V]... -- <argv...>   launch a GUI app
+  vdesk windows                  list windows (JSON: id/pid/title/x/y/w/h/overrideRedirect)
+  vdesk shot [--window sel] [--crop x,y,w,h] [--out file] [--json]    screenshot -> path or JSON meta
+  vdesk act [--trace|--no-trace] '<json steps or {steps,window,coord,trace}>'
+  vdesk wait '<json condition>'  wait for window/windowGone/titleChange/pixelChange
+  vdesk diff --before A.png --after B.png [--threshold 0.02]
+  vdesk paste --text <text> [--window sel] [--enter] [--delay ms]
+  vdesk window --window sel [--move x,y] [--resize w,h] [--maximize] [--activate]
+  vdesk tree [--window sel] [--max-depth N] [--max-nodes N] [--actions]
+  vdesk find --text <text|role> [--window sel] [--role role] [--limit N]
+  vdesk click-text --text <text> [--window sel] [--role role] [--enter] [--no-ocr]
+  vdesk ocr [--window sel] [--crop x,y,w,h] [--text filter] [--lang chi_sim+eng]
   vdesk preview [--stop]         start/stop view-only x11vnc on 127.0.0.1:${VNC_PORT}
   vdesk view                     open vncviewer on the human display (:0)
+
+  window selector: 0x... id | title regex | pid:1234 | focused | {"title":"...","pid":N,"id":"0x.."}
+  act step coords: x,y (root / coord mode) | wx,wy (window client px) | cx,cy (0..1 of window) | drag from*/to*
+  act coord mode : root | window | logical (÷96dpi scale)
 `)
 }
 
@@ -369,6 +1107,14 @@ try {
   else if (cmd === 'windows') await cmdWindows()
   else if (cmd === 'shot') await cmdShot(rest)
   else if (cmd === 'act') await cmdAct(rest)
+  else if (cmd === 'wait') await cmdWait(rest)
+  else if (cmd === 'diff') await cmdDiff(rest)
+  else if (cmd === 'paste') await cmdPaste(rest)
+  else if (cmd === 'window') await cmdWindow(rest)
+  else if (cmd === 'tree') await cmdTree(rest)
+  else if (cmd === 'find') await cmdFind(rest)
+  else if (cmd === 'click-text') await cmdClickText(rest)
+  else if (cmd === 'ocr') await cmdOcr(rest)
   else if (cmd === 'preview') await cmdPreview(rest)
   else if (cmd === 'view') await cmdView()
   else { usage(); process.exitCode = 2 }

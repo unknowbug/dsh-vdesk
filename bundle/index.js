@@ -20,13 +20,33 @@ xdotool/import; do NOT open GUI apps on the human's desktop. The vdesk tools alw
 the virtual display, so the human can keep using the computer undisturbed.
 
 Typical loop:
-  1. vdesk_start  (idempotent; starts Xvfb + openbox if needed)
-  2. vdesk_launch {argv:["xterm"]}   (any GUI program; argv array, no shell)
-  3. vdesk_windows  (find window ids / titles / geometry)
-  4. vdesk_screenshot  -> returns a PNG path; call read_image on that path to look
-  5. vdesk_act {steps:[...]}  (click / move / type / key / drag / scroll / sleep / focus)
-  6. vdesk_screenshot again to verify the outcome from fresh state
-  7. vdesk_stop when finished (optional)
+  1. vdesk_start  (idempotent; starts Xvfb + openbox if needed; optional dpi)
+  2. vdesk_launch {argv:["xterm"]}   (any GUI program; argv array, no shell; optional env)
+  3. vdesk_windows  (find window ids / titles / geometry; x,y,w,h are the CLIENT area)
+  4. vdesk_screenshot  -> JSON with path (call read_image on the path) plus x,y,w,h,dpi,scale
+  5. vdesk_act {steps:[...], window:"title regex"}  (click / move / type / key / drag / scroll / sleep / focus / paste)
+  6. vdesk_wait {...} or per-step waitFor to wait for a window / title change / pixel change
+  7. vdesk_screenshot again (or vdesk_diff) to verify the outcome from fresh state
+  8. vdesk_stop when finished (optional)
+
+Coordinates: window x,y,w,h are the client area origin/size from xwininfo. In vdesk_act you can give
+  x,y    root/screen pixels (or interpreted per coord: 'root' | 'window' | 'logical' where logical = pixels / (dpi/96))
+  wx,wy  pixels relative to the window client area (needs a window selector; top-level or per-step "window")
+  cx,cy  fraction 0..1 of the window client area
+  drag  fromX/fromY/toX/toY or fromWx/fromWy/toWx/toWy or fromCx/fromCy/toCx/toCy
+  Every step can carry waitFor: {window:"regex"|windowGone|titleChange|pixelChange, timeoutMs}.
+
+For complex UIs prefer semantic targeting over guessed pixels:
+  vdesk_tree {window?} -> AT-SPI nodes (role, name, extents, actions)
+  vdesk_find {text?, role?, window?} -> matching nodes with extents and actions
+  vdesk_click_text {text, window?} -> clicks via AT-SPI action, else pointer, else OCR (tesseract)
+  vdesk_ocr {window?} -> tesseract text boxes in screen coordinates (fallback for apps without AT-SPI, e.g. Wine)
+Text entry: vdesk_paste {text} writes to the :99 clipboard and sends Ctrl+V (works with CJK/IME, keeps
+clipboard isolation from :0); use type{} only for ASCII into simple fields.
+
+DPI facts: vdesk_status reports dpi, xftDpi, scale (dpi/96) and the wine prefix LogPixels if readable;
+vdesk_start {dpi:N} sets the X server DPI (Xvfb -dpi on cold start, xrandr --dpi when already running).
+vdesk_act is logged to a trace dir (before/after PNG + steps JSON) by default; set trace:false to skip.
 
 The cua_driver_native__* / cua_* tools operate the human's physical desktop (:0) — do not
 use them for GUI tests; use vdesk_* instead. Shell build/test commands that need no GUI can
@@ -74,13 +94,16 @@ export function apply(ctx) {
     ctx.effect(() => ctx.tools.register(definition))
   }
 
+  const windowSelector = { type: 'string', description: 'Window selector: 0x... id, title regex, pid:1234, or focused' }
+
   register({
     name: 'vdesk_start',
-    description: 'Start the isolated virtual X desktop (Xvfb :99 + openbox). Idempotent. Optionally start a view-only VNC preview.',
+    description: 'Start the isolated virtual X desktop (Xvfb :99 + openbox). Idempotent. Optionally set X DPI and start a view-only VNC preview.',
     parameters: {
       type: 'object',
       properties: {
         size: { type: 'string', description: 'Screen size WxH, default 1920x1080' },
+        dpi: { type: 'number', description: 'X server DPI (Xvfb -dpi on cold start, xrandr --dpi when already running)' },
         vnc: { type: 'boolean', description: 'Also start view-only VNC on 127.0.0.1:5999' },
       },
     },
@@ -88,6 +111,7 @@ export function apply(ctx) {
     async execute(args) {
       const argv = ['start']
       if (args.size) argv.push(args.size)
+      if (args.dpi !== undefined) argv.push('--dpi', String(args.dpi))
       if (args.vnc) argv.push('--vnc')
       return run(argv)
     },
@@ -95,7 +119,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_status',
-    description: 'Report the virtual desktop status: running?, size, openbox pid, VNC address.',
+    description: 'Report the virtual desktop status as JSON: alive, size, dpi, xftDpi, scale, xvfb/openbox pid, VNC address, wine prefix LogPixels.',
     parameters: { type: 'object', properties: {} },
     output: textOutput,
     async execute() { return run(['status']) },
@@ -111,12 +135,13 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_launch',
-    description: 'Launch a GUI program on the virtual display (argv array; no shell). Returns its PID. Chromium-based browsers automatically get an isolated --user-data-dir unless argv already sets one.',
+    description: 'Launch a GUI program on the virtual display (argv array; no shell). Returns its PID. Chromium-based browsers automatically get an isolated --user-data-dir unless argv already sets one. env passes extra environment variables.',
     parameters: {
       type: 'object',
       properties: {
         argv: { type: 'array', items: { type: 'string' }, description: 'Program and arguments, e.g. ["xterm"] or ["/usr/bin/gedit", "file.txt"]' },
         cwd: { type: 'string', description: 'Working directory for the program' },
+        env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Extra environment variables for the program (e.g. {"GDK_SCALE":"2"})' },
         waitMs: { type: 'number', description: 'Wait this many ms after spawn before returning (default 300)' },
       },
       required: ['argv'],
@@ -125,6 +150,7 @@ export function apply(ctx) {
     async execute(args) {
       const argv = ['launch']
       if (args.cwd) argv.push('--cwd', args.cwd)
+      for (const [k, v] of Object.entries(args.env || {})) argv.push('--env', `${k}=${String(v)}`)
       argv.push('--', ...args.argv.map(String))
       const r = await run(argv)
       const wait = Number.isFinite(args.waitMs) ? args.waitMs : 300
@@ -135,7 +161,7 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_windows',
-    description: 'List windows on the virtual display as JSON: id, pid, title, x, y, width, height.',
+    description: 'List windows on the virtual display as JSON: id, pid, title, and the client-area geometry x, y, w, h (from xwininfo, not the frame), plus overrideRedirect.',
     parameters: { type: 'object', properties: {} },
     output: textOutput,
     async execute() { return run(['windows']) },
@@ -143,40 +169,242 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_screenshot',
-    description: 'Capture the virtual display (or one window) to a PNG and return the path. Call read_image on that path to view it.',
+    description: 'Capture the virtual display (or a window region) from the ROOT window and crop. Returns JSON {path, x, y, w, h, dpi, scale, window}. Call read_image on the path. Root cropping also captures override-redirect popups/menus.',
     parameters: {
       type: 'object',
       properties: {
-        windowId: { type: 'string', description: 'Optional window id from vdesk_windows (e.g. 0x0040000c); omitted = full screen' },
-        out: { type: 'string', description: 'Optional output path; default /tmp/dsh-vdesk/shots/shot-<timestamp>.png' },
+        windowId: { type: 'string', description: 'Optional window id from vdesk_windows (e.g. 0x0040000c); crops to the window client area' },
+        window: windowSelector,
+        crop: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4, description: 'Optional root-space crop [x, y, w, h]' },
+        out: { type: 'string', description: 'Optional output path; default under the vdesk state dir' },
       },
     },
     output: textOutput,
     async execute(args) {
-      const argv = ['shot']
+      const argv = ['shot', '--json']
       if (args.windowId) argv.push('--window', String(args.windowId))
+      else if (args.window) argv.push('--window', String(args.window))
+      if (Array.isArray(args.crop)) argv.push('--crop', args.crop.join(','))
       if (args.out) argv.push('--out', String(args.out))
-      return run(argv, 40000)
+      return run(argv, 60000)
     },
   })
 
   register({
     name: 'vdesk_act',
-    description: 'Send mouse/keyboard steps to the virtual display, in order. Each step is an object: move{x,y}, click{x?,y?,button?,count?}, dblclick{x?,y?}, rightclick{x?,y?}, type{text}, key{keys}, drag{fromX,fromY,toX,toY}, scroll{direction,amount}, sleep{ms}, focus{windowId}, windowclose{windowId}. Returns per-step ok.',
+    description: 'Send mouse/keyboard steps to the virtual display, in order. Step actions: move{x,y|wx,wy|cx,cy}, click{x?,y?,button?,count?}, dblclick, rightclick, type{text}, key{keys}, drag{from*,to*}, scroll{direction,amount}, sleep{ms}, focus{windowId}, windowclose{windowId}, paste{text,enter?}. Steps may carry waitFor{} (same keys as vdesk_wait). Top level: window (selector used for wx/wy/cx/cy), coord ("root"|"window"|"logical"), trace (default true: saves before/after PNG + steps JSON). Returns per-step ok/at/wait.',
     parameters: {
       type: 'object',
       properties: {
         steps: {
           type: 'array',
-          description: 'Ordered action objects, e.g. [{"action":"click","x":120,"y":80},{"action":"type","text":"hello"},{"action":"key","keys":"Return"}]',
+          description: 'Ordered action objects, e.g. [{"action":"click","wx":20,"wy":30},{"action":"type","text":"hello"},{"action":"key","keys":"Return"}]',
           items: { type: 'object', properties: { action: { type: 'string' } }, required: ['action'] },
         },
+        window: windowSelector,
+        coord: { type: 'string', enum: ['root', 'window', 'logical'], description: 'How bare x/y in a step are interpreted (default root). "logical" divides by dpi/96.' },
+        trace: { type: 'boolean', description: 'Save before/after screenshots and steps JSON under <state>/trace (default true)' },
       },
       required: ['steps'],
     },
     output: textOutput,
     async execute(args) {
-      return run(['act', '--json', JSON.stringify(args.steps)], 90000)
+      const payload = { steps: args.steps }
+      if (args.window !== undefined) payload.window = args.window
+      if (args.coord) payload.coord = args.coord
+      if (args.trace !== undefined) payload.trace = args.trace
+      return run(['act', '--json', JSON.stringify(payload)], 120000)
+    },
+  })
+
+  register({
+    name: 'vdesk_wait',
+    description: 'Wait until a condition holds (polls every intervalMs): window (title regex appears), windowGone (no window title matches), windowId / windowIdGone, titleChange (title of the selected window differs from now), pixelChange {x?,y?,w?,h?,threshold?: fraction}. JSON {ok, timedOut?, waitedMs, ...}.',
+    parameters: {
+      type: 'object',
+      properties: {
+        window: { type: 'string', description: 'Title regex to wait for' },
+        windowGone: { type: 'string', description: 'Title regex that must disappear' },
+        windowId: { type: 'string', description: 'Window id to wait for' },
+        windowIdGone: { type: 'string', description: 'Window id to wait for disappearance' },
+        titleChange: { description: 'Window selector (string) whose title must change from now' },
+        pixelChange: {
+          type: 'object',
+          description: 'Wait until pixels change vs a snapshot of the region {x,y,w,h,threshold} (threshold = changed-pixel fraction, default any change)',
+          properties: { x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' }, threshold: { type: 'number' } },
+        },
+        timeoutMs: { type: 'number', description: 'Default 8000' },
+        intervalMs: { type: 'number', description: 'Default 150' },
+      },
+    },
+    output: textOutput,
+    async execute(args) {
+      const r = await run(['wait', JSON.stringify(args)], 120000)
+      return r
+    },
+  })
+
+  register({
+    name: 'vdesk_diff',
+    description: 'Compare two PNG screenshots: JSON with changed, pixels, ratio, and bbox [x,y,w,h] of the changed region (threshold = per-pixel difference threshold, default 0 = any change).',
+    parameters: {
+      type: 'object',
+      properties: {
+        before: { type: 'string', description: 'Path of the earlier PNG' },
+        after: { type: 'string', description: 'Path of the later PNG' },
+        threshold: { type: 'number', description: 'Per-pixel difference threshold (0..1), default 0' },
+      },
+      required: ['before', 'after'],
+    },
+    output: textOutput,
+    async execute(args) {
+      const argv = ['diff', '--before', String(args.before), '--after', String(args.after)]
+      if (args.threshold !== undefined) argv.push('--threshold', String(args.threshold))
+      return run(argv, 60000)
+    },
+  })
+
+  register({
+    name: 'vdesk_paste',
+    description: 'Set the :99 clipboard to text (xclip on the virtual display) and send Ctrl+V; optional enter presses Return, optional window activates the window first. Keeps clipboard isolation from :0 and works with CJK/IME text.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Text to paste' },
+        window: windowSelector,
+        enter: { type: 'boolean', description: 'Press Return after pasting' },
+        delay: { type: 'number', description: 'Milliseconds between setting clipboard and Ctrl+V (default 80)' },
+      },
+      required: ['text'],
+    },
+    output: textOutput,
+    async execute(args) {
+      const argv = ['paste', '--text', String(args.text)]
+      if (args.window) argv.push('--window', String(args.window))
+      if (args.enter) argv.push('--enter')
+      if (args.delay !== undefined) argv.push('--delay', String(args.delay))
+      return run(argv, 30000)
+    },
+  })
+
+  register({
+    name: 'vdesk_window',
+    description: 'Manage a window: move to x,y, resize to w,h, maximize, or activate. Returns the resulting client geometry. Use it to hold client size fixed when comparing DPI/layout.',
+    parameters: {
+      type: 'object',
+      properties: {
+        window: windowSelector,
+        move: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2, description: '[x, y] root coordinates' },
+        resize: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2, description: '[w, h]' },
+        maximize: { type: 'boolean' },
+        activate: { type: 'boolean' },
+      },
+      required: ['window'],
+    },
+    output: textOutput,
+    async execute(args) {
+      const argv = ['window', '--window', String(args.window)]
+      if (Array.isArray(args.move)) argv.push('--move', args.move.join(','))
+      if (Array.isArray(args.resize)) argv.push('--resize', args.resize.join(','))
+      if (args.maximize) argv.push('--maximize')
+      if (args.activate) argv.push('--activate')
+      return run(argv, 30000)
+    },
+  })
+
+  register({
+    name: 'vdesk_tree',
+    description: 'AT-SPI accessibility tree of a window (or all windows on the display) as JSON nodes: role, name, extents [x,y,w,h] in screen coords, childCount, depth, optional actions. Apps without AT-SPI return empty.',
+    parameters: {
+      type: 'object',
+      properties: {
+        window: windowSelector,
+        maxDepth: { type: 'number', description: 'Default 6' },
+        maxNodes: { type: 'number', description: 'Default 400' },
+        actions: { type: 'boolean', description: 'Include node actions' },
+      },
+    },
+    output: textOutput,
+    async execute(args) {
+      const argv = ['tree']
+      if (args.window) argv.push('--window', String(args.window))
+      if (args.maxDepth !== undefined) argv.push('--max-depth', String(args.maxDepth))
+      if (args.maxNodes !== undefined) argv.push('--max-nodes', String(args.maxNodes))
+      if (args.actions) argv.push('--actions')
+      return run(argv, 60000)
+    },
+  })
+
+  register({
+    name: 'vdesk_find',
+    description: 'Find AT-SPI nodes by text (name substring) and/or role, optionally within one window. Returns matches with role, name, extents, actions.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' },
+        role: { type: 'string', description: 'AT-SPI role name, e.g. "button", "label"' },
+        window: windowSelector,
+        limit: { type: 'number', description: 'Max matches (default 20)' },
+        actions: { type: 'boolean', description: 'Include node actions' },
+      },
+    },
+    output: textOutput,
+    async execute(args) {
+      const argv = ['find']
+      if (args.text) argv.push('--text', String(args.text))
+      if (args.role) argv.push('--role', String(args.role))
+      if (args.window) argv.push('--window', String(args.window))
+      if (args.limit !== undefined) argv.push('--limit', String(args.limit))
+      if (args.actions) argv.push('--actions')
+      return run(argv, 60000)
+    },
+  })
+
+  register({
+    name: 'vdesk_click_text',
+    description: 'Click the UI element showing the given text: tries AT-SPI action (or pointer at the node), falls back to OCR (tesseract) word center for apps without AT-SPI (e.g. Wine). Returns the method used and coordinates.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' },
+        window: windowSelector,
+        role: { type: 'string', description: 'Optional AT-SPI role filter' },
+        enter: { type: 'boolean', description: 'Press Return after clicking' },
+        noOcr: { type: 'boolean', description: 'Skip the OCR fallback' },
+      },
+      required: ['text'],
+    },
+    output: textOutput,
+    async execute(args) {
+      const argv = ['click-text', '--text', String(args.text)]
+      if (args.window) argv.push('--window', String(args.window))
+      if (args.role) argv.push('--role', String(args.role))
+      if (args.enter) argv.push('--enter')
+      if (args.noOcr) argv.push('--no-ocr')
+      return run(argv, 150000)
+    },
+  })
+
+  register({
+    name: 'vdesk_ocr',
+    description: 'OCR the virtual display (or a window/crop) with tesseract and return text boxes in screen coordinates. Filter with text. Requires tesseract.',
+    parameters: {
+      type: 'object',
+      properties: {
+        window: windowSelector,
+        crop: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4, description: '[x,y,w,h]' },
+        text: { type: 'string', description: 'Filter words containing this text' },
+        lang: { type: 'string', description: 'tesseract language list, default chi_sim+eng' },
+      },
+    },
+    output: textOutput,
+    async execute(args) {
+      const argv = ['ocr']
+      if (args.window) argv.push('--window', String(args.window))
+      if (Array.isArray(args.crop)) argv.push('--crop', args.crop.join(','))
+      if (args.text) argv.push('--text', String(args.text))
+      if (args.lang) argv.push('--lang', String(args.lang))
+      return run(argv, 150000)
     },
   })
 
