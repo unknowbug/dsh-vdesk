@@ -6,8 +6,7 @@
 给 DeepSeek Harness（DSH）里的 AI 一个**独立的 GUI 工作台**：Xvfb `:99` + openbox + 可选只读 VNC。
 AI 在其中启动窗口、截图、点按、打字、验证；人类自己的 `:0`（鼠标、焦点、剪贴板、窗口）完全不受影响。
 
-> 项目位置：`<repo>`（独立项目，不依赖 DSH 源码、不依赖 CUA 插件）。
-> 当前状态（2027-01-01 接手时）：已注册进 `~/.dsh/profiles/web` 并**热加载生效**；`:99` 上跑着 Xvfb 1920x1080 + openbox，x11vnc 监听 `127.0.0.1:5999`（view-only）。接手记录与缺陷台账见 `docs/HANDOVER.md`。
+独立项目：不依赖 DSH 源码、不依赖 CUA 插件；CLI 纯 Node 标准库，无第三方依赖。
 
 ## 目录
 
@@ -21,15 +20,15 @@ dsh-vdesk/
 ├── scripts/
 │   ├── apply.sh             # 把 bundle 注册进 ~/.dsh/profiles/web（幂等，备份 package.json）
 │   ├── uninstall.sh         # 反向注销 bundle（不动 /tmp 里的运行状态）
-│   ├── selftest.sh          # 一键自测：失败路径 → start → launch xterm → windows → shot → act → 指针断言 → 清理
-│   ├── regression.sh        # 安全回归：stop 不误杀诱饵进程 + stop→start 恢复
-│   └── browser-isolation.sh # 浏览器隔离回归：默认注入独立 profile / windowclose 后回收 / stop 不波及主窗口浏览器
-├── docs/
-│   └── HANDOVER.md          # 接手文档：现状快照、缺陷台账、待办、维护流程
-├── backups/                 # apply.sh 每次改动 profile 前留下的 package.json 备份
-├── logs/                    # 预留日志目录
-└── README.md                # 本文件（架构、工具参考、维护手册）
+│   ├── selftest.sh          # 端到端自测（14 项）
+│   ├── regression.sh        # stop 安全性回归（11 项）
+│   └── browser-isolation.sh # Chromium 浏览器隔离回归（10 项）
+├── CHANGELOG.md             # 变更记录
+├── LICENSE                  # MITNC-1.1
+└── README.md
 ```
+
+本地运行时产物（不进版本控制）：`backups/`（apply/uninstall 前的 profile 快照）、`logs/`。
 
 运行时文件（不属于项目，可随时删）：
 
@@ -37,6 +36,7 @@ dsh-vdesk/
 |---|---|
 | `/tmp/dsh-vdesk/state.json` | 当前 display、尺寸、xvfb/openbox/x11vnc 的 pid |
 | `/tmp/dsh-vdesk/shots/*.png` | 默认截图输出 |
+| `/tmp/dsh-vdesk/browser-profiles/<display>/<browser>/` | Chromium 系浏览器自动注入的独立 profile |
 | `~/.dsh/profiles/web/package.json` | `dependencies["dsh-vdesk"] = "link:<repo>/bundle"`，`dsh.profile.bundles` 追加 `dsh-vdesk` |
 | `~/.dsh/profiles/web/node_modules/dsh-vdesk` | 指向 `bundle/` 的软链（apply.sh 建立） |
 
@@ -66,7 +66,7 @@ bundle/index.js  ──(execFile node bin/vdesk.mjs …)──▶  bin/vdesk.mjs
 
 ## 安装 / 启用 / 卸载
 
-> 以下命令以仓库根目录为工作目录（`cd <repo>`）。
+> 以下命令以仓库根目录为工作目录。
 
 ```bash
 # 注册 bundle 到 web profile（幂等；会先备份 profile 的 package.json 到 backups/）
@@ -76,7 +76,7 @@ bash scripts/apply.sh ~/.dsh/profiles/web
 cd /path/to/dsh-src
 node --import tsx/esm apps/cli/src/bin.ts --profile web --dump-config | grep -n dsh-vdesk
 
-# 热加载：web profile 的 patchReload=live —— 改完 bundle 后 touch 一下用户补丁层即可（见“维护手册”）
+# 热加载：web profile 的 patchReload=live —— 改完 bundle 后 touch 一下用户补丁层即可
 touch ~/.dsh/profiles/web/cordis.patch.yml
 
 # 卸载 bundle（保留 /tmp 运行状态；如需一并停止先跑 vdesk stop）
@@ -91,8 +91,8 @@ bash scripts/uninstall.sh ~/.dsh/profiles/web
 |---|---|---|
 | `vdesk_start` | `size?: "1920x1080"`、`vnc?: bool` | 启 Xvfb+openbox（幂等）；`vnc` 同时起只读 VNC。返回 `vdesk ready: …` |
 | `vdesk_status` | — | JSON：display、alive、size、openbox pid、vnc 地址 |
-| `vdesk_stop` | — | 杀 openbox / x11vnc / Xvfb（及它们的子进程），清 state.json |
-| `vdesk_launch` | `argv: string[]`（必填）、`cwd?`、`waitMs?`（默认 300） | `spawn` 到 `:99`，返回 `{pid, argv, display, profile}`；Chromium 系浏览器未显式给 `--user-data-dir` 时自动注入独立 profile（见下） |
+| `vdesk_stop` | — | 杀该 display 的 Xvfb / openbox / x11vnc（以及连在 Xvfb 上的应用），清 state.json |
+| `vdesk_launch` | `argv: string[]`（必填）、`cwd?`、`waitMs?`（默认 300） | `spawn` 到 `:99`，返回 `{pid, argv, display, profile}`；Chromium 系浏览器未显式给 `--user-data-dir` 时自动注入独立 profile（见「已知限制」） |
 | `vdesk_windows` | — | JSON 数组：`{id, desktop, pid, x, y, w, h, title}`（来自 `wmctrl -lGp`） |
 | `vdesk_screenshot` | `windowId?`、`out?` | `import -window root|<id> <out>`；返回 PNG 绝对路径。模型随后 `read_image` 看 |
 | `vdesk_act` | `steps: Step[]`（必填） | 逐条执行 `xdotool`，返回每步 `{action, ok, error?}` |
@@ -102,7 +102,7 @@ bash scripts/uninstall.sh ~/.dsh/profiles/web
 
 | action | 字段 | 说明 |
 |---|---|---|
-| `move` | `x, y` | `xdotool mousemove --sync` |
+| `move` | `x, y` | `xdotool mousemove <x> <y>`（不带 `--sync`） |
 | `click` | `x?, y?, button?=1, count?=1, delay?=80` | 给了 x/y 先移动再点 |
 | `dblclick` | `x?, y?` | 同上，`count=2` |
 | `rightclick` | `x?, y?` | `button=3` |
@@ -136,41 +136,19 @@ node bin/vdesk.mjs stop
 |---|---|---|
 | `VDESK_DISPLAY` | `:99` | 虚拟 display 号（改这里需重新 `start`；插件侧无需改） |
 | `VDESK_VNC_PORT` | `5999` | VNC 端口（仅监听 127.0.0.1） |
-| `VDESK_STATE_DIR` | `/tmp/dsh-vdesk` | 状态文件与截图目录 |
+| `VDESK_STATE_DIR` | `/tmp/dsh-vdesk` | 状态文件、截图与浏览器 profile 目录 |
 | `VDESK_HUMAN_DISPLAY` | `:0` | 仅 `vdesk view` 使用——它要在人类桌面开预览窗 |
+| `VDESK_CLI` | — | 插件查找 CLI 的覆盖路径；未设置时按 `bundle/index.js` 相对位置解析 |
 
-## 验证清单（改完必须跑）
+## 测试
 
 ```bash
-bash scripts/selftest.sh            # 14 项：失败路径 → start → launch → windows → shot → act → 指针断言 → 清理
-bash scripts/selftest.sh --stop     # 跑完顺手关停虚拟桌面
+bash scripts/selftest.sh            # 14 项：失败路径 → start → launch xterm → windows → shot → act → 指针断言 → 清理
 bash scripts/regression.sh          # 11 项：stop 不误杀无关进程；会 stop → start --vnc 一次
-bash scripts/browser-isolation.sh   # 10 项：Chromium 浏览器默认独立 profile / 回收无窗口实例 / stop 不波及主窗口浏览器
+bash scripts/browser-isolation.sh   # 10 项：Chromium 默认独立 profile / 回收无窗口实例 / stop 不波及主窗口浏览器（无浏览器时跳过）
 ```
 
-`selftest.sh` 会：
-1. `launch -- /nonexistent/...` 必须非零退出、只输出 `vdesk error: ...`、没有未处理异常的堆栈；
-2. `start 1920x1080` 并确认 `alive=true`；
-3. 在 `:99` 上启动 `xterm -T dsh-vdesk-selftest`，`windows` 按 pid 找到窗口与中心点；
-4. `shot` 落盘到 `/tmp/dsh-vdesk/selftest/shot-*.png` 并检查非空；
-5. `act`：点击窗口中央、输入 `echo VDESK-SELFTEST` + Return、等待；再 `shot`，用 `convert difference -threshold 0` 统计**真实变化像素数**（`compare -metric AE` 在 IM7 Q16 给的是量化误差和，不是像素计数）；
-6. 断言 `:99` 指针确实到过 (800,600) 与 (321,123)（合成输入落在虚拟屏上的确证）；
-7. 清理：`windowclose` 后按 pid 确保 xterm 进程已退出（`windowclose` 只销毁窗口，进程可能变孤儿）；
-8. 打印 PASS/FAIL 汇总，退出码 0/1。
-
-> 不再断言「人类 `:0` 指针前后相等」：人类自己动鼠标就会让它假失败，`:0` 不存在时两个空串相等又会假通过。隔离性由第 6 步的 `:99` 断言 + CLI 的 `DISPLAY` 常量保证。
-
-`browser-isolation.sh`（机器上有 Chromium 系浏览器时才跑，没有则跳过）：
-1. 不给 `--user-data-dir` 直接 `vdesk_launch` 一个浏览器 → 返回的 `argv` 里应带 `--user-data-dir=<VDESK_STATE_DIR>/browser-profiles/<display>/<browser>`，`profile` 字段非空，窗口落在 `:99`；
-2. `windowclose` 后同 profile 再启动 → 无窗口残留实例被回收，重新出窗口；
-3. `vdesk stop` → 测试前已在运行的浏览器进程（人类主窗口）全部存活，`:99` 的测试浏览器消失。
-
-插件加载的额外验证（改了个 bundle 后）：
-
-```bash
-cd /path/to/dsh-src
-node --import tsx/esm apps/cli/src/bin.ts --profile web --dump-config | grep -n dsh-vdesk   # exit 0 + 出现 dsh-vdesk 行
-```
+依赖：`xterm`、ImageMagick（`convert`）、`wmctrl`、`xdotool`、`xrandr`、`python3`（`regression.sh` 的诱饵进程）；`browser-isolation.sh` 需要本机有 Chromium 系浏览器，没有则跳过。
 
 ## 已知限制
 
@@ -182,47 +160,10 @@ node --import tsx/esm apps/cli/src/bin.ts --profile web --dump-config | grep -n 
 * **VNC 只读**：`x11vnc -viewonly`，只绑定 127.0.0.1——仅供本地观察，不能反向操作。
 * **无安全沙箱**：`:99` 里的程序仍以当前用户身份运行，能访问你的文件系统。这是“防打扰”，不是“防恶意”；安全隔离请另用容器/沙盒。
 * **不接管已有窗口**：`:99` 上只看到虚拟屏里启动的应用；人类 `:0` 上已经开着的应用不会搬过来（需要在其 `:99` 重新启动）。
-* **`windowclose` 不保证终止进程**：`xdotool windowclose` 只销毁窗口，xterm 等进程可能变成无窗口的孤儿继续活着。要连带杀进程用 `vdesk_stop`（随 Xvfb 一起退出），或在自测里按 pid 清理。
-* **`vdesk stop` 只清身份匹配的进程**：按 `argv[0]` basename（Xvfb/x11vnc/openbox）+ argv/environ 里 display 精确相等来匹配，**不按命令行子串**——否则任何 shell/编辑器只要命令行里带 `Xvfb :99` 字样就会被误杀（已修复并加了 `regression.sh`）。
-* **Chromium 系浏览器默认注入独立 profile**：`vdesk_launch` 识别 `microsoft-edge` / `msedge` / `google-chrome*` / `chromium*` / `brave*` / `vivaldi*` / `opera*` / `yandex-browser*`，未显式给 `--user-data-dir` 时自动注入 `<VDESK_STATE_DIR>/browser-profiles/<display>/<browser>`；显式给了就尊重用户。原因：Chromium 的 SingletonLock 会把同 profile 的新启动转发给已有实例——那个实例若在 `:0`，窗口就开在人类屏幕上（实测：在 `:99` 用 `:98` 的 profile 启动，新进程退出、窗口出现在 `:98`）。规则：**永远不要给 `vdesk_launch` 传人类正在用的 profile**（例如 `~/.local/share/pwa-dsh` 或 `~/.config/microsoft-edge`）。
+* **`windowclose` 不保证终止进程**：`xdotool windowclose` 只销毁窗口，xterm 等进程可能变成无窗口的孤儿继续活着。要连带杀进程用 `vdesk_stop`（随 Xvfb 一起退出），或按 pid 清理。
+* **`vdesk stop` 按进程身份清理**：按 `argv[0]` basename（Xvfb/x11vnc/openbox）+ argv/environ 里 display 精确相等来匹配，不按命令行子串。
+* **Chromium 系浏览器默认注入独立 profile**：`vdesk_launch` 识别 `microsoft-edge` / `msedge` / `google-chrome*` / `chromium*` / `brave*` / `vivaldi*` / `opera*` / `yandex-browser*`，未显式给 `--user-data-dir` 时自动注入 `<VDESK_STATE_DIR>/browser-profiles/<display>/<browser>`；显式给了就尊重用户。原因：Chromium 的 SingletonLock 会把同 profile 的新启动转发给已有实例——那个实例若在 `:0`，窗口就开在人类屏幕上。规则：**永远不要给 `vdesk_launch` 传人类正在用的 profile**（例如 `~/.local/share/pwa-dsh` 或 `~/.config/microsoft-edge`）。
 * **无窗口浏览器实例会被回收**：`windowclose` 后 Chromium 进程可能继续无窗口存活，同 profile 再启动会被原实例接管、永远等不到窗口；CLI 在启动前发现同 profile 实例在本 display 无窗口时会先结束它再启动。有窗口的实例则正常复用（新标签开在已有窗口里）。
-
-## 维护手册（给未来的维护 session）
-
-1. **先读本 README 和 `bin/vdesk.mjs` 头部注释**，再用 `node bin/vdesk.mjs status` 确认真实状态。不要凭记忆改。
-2. **改 CLI 后**：`node --check bin/vdesk.mjs` → `bash scripts/selftest.sh`。CLI 改动即时生效（插件每次调用都 `execFile node …`）。
-3. **改 `bundle/index.js` 后**：`node --check bundle/index.js` → `touch ~/.dsh/profiles/web/cordis.patch.yml` 触发热重载（web profile `patchReload: live`）→ 新会话的系统提示里应出现 `/tool:vdesk/` 的指引。改工具 schema 时保持 `parameters` 为 JSON Schema 对象根（`{type:'object',properties:{…}}`）——`ctx.tools.register` 原样投影给模型，扁平写法会得到 `type: null` 报错。
-4. **改 `bin/vdesk.mjs` 的命令行参数/输出格式**：同步更新 `bundle/index.js` 里 `run([...])` 的调用；工具返回的字符串不要依赖人类可读格式以外的隐藏状态。
-5. **迁移 profile 注册**：`scripts/apply.sh <profile-dir>` 可重放；它只改目标 profile 的 `package.json`（备份在 `backups/`）并建 `node_modules/dsh-vdesk` 软链。`uninstall.sh` 是它的逆操作。
-6. **不要手改 DSH 源码来让本插件工作**；整个方案走 DSH 公开插件 API（`ctx.tools.register` / `ctx.systemPrompt.section` / `ctx.effect`）。
-7. **状态文件与运行时目录可删**：`/tmp/dsh-vdesk` 丢失只会丢 pid 记录；`vdesk start` 会重新探测 `:99` 并补 openbox。`vdesk stop` 才是清理进程。
-8. **回归检查清单**（每次改动至少跑）：
-   - `node bin/vdesk.mjs status`（alive=true，vnc 可空）
-   - `selftest.sh` 全 PASS（14 项）
-   - 动过 stop / 进程判定 → `regression.sh` 全 PASS（11 项）
-   - 动过 launch / 浏览器识别 → `browser-isolation.sh` 全 PASS（10 项）
-   - `xdotool`/`import` 命令全部带 `DISPLAY=:99`（grep 一遍脚本，确认没有漏掉 `envWithDisplay` 的调用）
-   - 插件热加载后系统提示出现 `tool:vdesk`
-   - `:0` 的指针/剪贴板未被测试触碰：`selftest.sh` 里只看 `:99` 指针；剪贴板可手工 `xclip -o -selection clipboard` 在跑 act 前后对比
-9. **踩过的坑（别踩回去）**：
-   - `xdotool mousemove --sync X Y` 在指针已经位于目标坐标时不会产生 MotionNotify，`--sync` 会一直等——实测在连续两次移动到同一点时直接挂住（单步 20s 超时）。`bin/vdesk.mjs` 里所有 move/drag 已去掉 `--sync`（只有 `focus` 的 `windowactivate --sync` 保留）。加新动作时注意这一点。
-   - **进程清理禁用命令行子串匹配**：旧版 `cmdStop` 用 `cmdline.includes('Xvfb') && cmdline.includes(':99')` 兜底，把执行 stop 的 shell 一起 SIGTERM 了（实测）。现在用 `isXvfbProc/isVncProc/isOpenboxProc`（argv[0] basename + argv/environ 精确匹配）。
-   - **spawn 失败是异步事件**：`launch` 必须 `await` 一次 `spawn`/`error` 竞态再 `unref()`，否则 ENOENT 会以未处理 error 事件崩掉，还会先打印一行没有 pid 的 JSON。
-   - **`windowclose` 不等于杀进程**：自测收尾要按 pid 补刀。
-   - **`compare -metric AE` 不是变化像素数**：IM7 Q16 返回量化误差和；要像素计数用 `convert a b -compose difference -composite -threshold 0 -format '%[fx:round(mean*w*h)]' info:`。
-   - **Chromium 会改写 `/proc/<pid>/cmdline`**（setproctitle）：启动后 argv 变成「空格拼接的单字符串」，按 argv 数组精确匹配找不到 `--user-data-dir=...`。判断某浏览器进程是否用某个 profile，要在 cmdline 文本里找精确的 `--user-data-dir=<profile>` 并校验可执行文件名仍是浏览器。
-   - **不要用 `pkill chrome` / `pkill msedge` 清理**：那会连人类主窗口的浏览器一起杀。用 `vdesk stop`（只清 :99 的显示进程，浏览器随 Xvfb 退出）或按具体 pid。
-10. **备份约定**：`apply.sh` 自动把 profile `package.json` 备份到 `backups/web-package.json.<时间戳>.bak`；改前可再手工 `cp` 一份到 `backups/`。临时备份不要放 `~/` 根目录。
-11. **已知 TODO**：多 session 独立 display（每会话状态目录 + `VDESK_DISPLAY`）；Wayland 后端（headless wlroots/EGL）；`vdesk_act` 加 `paste`（剪贴板桥接）；把整条链路接进 DSH 的“该用虚拟屏”自动路由（目前靠系统提示词约束模型）。
-12. **接手文档**：`docs/HANDOVER.md` 记录了 2027-01-01 接手时的现状快照、D1–D8 缺陷台账（现象/根因/修复/回归）、未修复待办和命令清单。接手先读它。
-
-## 变更记录
-
-| 日期 | 变更 |
-|---|---|
-| 2027-01-01 | 初始化：`bin/vdesk.mjs`、`bundle/`（8 个工具 + 系统提示 `tool:vdesk`）、`scripts/apply.sh`、`uninstall.sh`、`selftest.sh`；注册进 `~/.dsh/profiles/web` 并热加载生效；`selftest.sh` PASS=9 FAIL=0（start → launch xterm → windows → shot → act → 像素变化 → 人类指针未动） |
-| 2027-01-01 | **接手维护**：修 D1 `stop` 按命令行子串误杀无关进程（实测杀掉执行 stop 的 shell）→ 改 argv 身份判定；修 D2 `launch` 不存在程序抛未处理 error 事件；重写 `selftest.sh`（14 项：失败路径、`:99` 指针断言取代不可靠的 `:0` 前后对比、按 pid 清理 xterm、真实像素差计数）；新增 `scripts/regression.sh`（11 项安全回归）；修 D6 `start` 存活时记录实测尺寸、D7 插件 CLI 路径改为 `VDESK_CLI`/`import.meta.url` 相对解析、D8 `vncPid` 按 display+端口匹配；新增 `docs/HANDOVER.md`；`git init` 接手基线。收尾验证：`selftest.sh` PASS=14 FAIL=0，`regression.sh` PASS=11 FAIL=0，`:99` 恢复运行（Xvfb+openbox+x11vnc） |
-| 2027-01-01 | **浏览器隔离**：实测 `vdesk stop` 不误杀人类主窗口 Edge（8658/9807/14316 均存活，`:99` 的测试浏览器随 Xvfb 退出）；实测 Chromium SingletonLock 跨屏：`:98` 上的 profile 被 `:99` 启动复用、窗口出现在 `:98`；`vdesk_launch` 对 Chromium 系浏览器默认注入 `<state>/browser-profiles/<display>/<browser>` 的独立 `--user-data-dir`（显式给了则尊重），返回 JSON 增 `profile` 字段；`windowclose` 后无窗口残留实例在下次同 profile 启动前回收（注意 Chromium setproctitle 改写 cmdline）；新增 `scripts/browser-isolation.sh`（PASS=10）；`selftest.sh` PASS=14、`regression.sh` PASS=11 复核通过 |
 
 ## 许可证
 
