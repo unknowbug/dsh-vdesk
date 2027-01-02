@@ -1,6 +1,26 @@
 # 变更记录
 
-版本号沿用 `bundle/package.json`（当前 `0.2.0`）。
+版本号沿用 `bundle/package.json`（当前 `0.2.1`）。
+
+## [0.2.1] — 2027-01-02
+
+修复会话耦合应用（DDE 单实例）把窗口泄漏到人类 `:0` 的问题（BUG-REPORT-2027-01-02-dde-filemanager-session-escape）。
+
+### 修复
+
+- `vdesk start` 起一条专用 session D-Bus（`dbus-daemon --session --address=unix:path=<state>/dbus/session.sock --fork --print-address=1 --print-pid=1`）与专用 `XDG_RUNTIME_DIR`（`<state>/runtime`，0700），地址/pid/runtime 记入 `state.json`（`sessionBusAddress/sessionBusPid/sessionRuntimeDir`）；`vdesk_status` 增加 `sessionBus`
+- `vdesk_launch` 新增 `--isolate-session`（插件 `isolateSession:true`）：子进程得到 `DBUS_SESSION_BUS_ADDRESS=<专用总线>`、`XDG_RUNTIME_DIR=<专用 runtime>`；`DISPLAY` 永远强制 `:99`（`env` 不能覆盖它）
+- `dde-file-manager` 自动隔离：识别到 basename 后把 argv[0] 改写为 `/usr/libexec/dde-file-manager`（绕开 `/usr/bin` 包装脚本的 `dbus-send --dest=org.freedesktop.FileManager1` 转发，以及 dbus 失败时回退 `file-manager.sh` 的二次泄漏路径），并自动开 session 隔离；返回 JSON 增加 `isolated:true` 与 `session`
+- 启动后泄漏校验（默认开启，`--no-verify`/`verify:false` 关闭，`--verify-ms`/`verifyMs` 默认 1500）：在 verifyMs 内看 `:99` 是否出现属于本次启动进程树（窗口 `_NET_WM_PID` 沿 `/proc/<pid>/stat` ppid 链）的窗口；同时对比 `:0`（`VDESK_HUMAN_DISPLAY`）窗口 id 集合。`:99` 无窗口而 `:0` 有新增 → `verify.escaped=true`、stderr `vdesk error: window escaped to human display :0 ...`、退出码 1
+- `vdesk stop` 按 socket 路径识别并结束专用 `dbus-daemon`（不会碰人类/系统总线），删除 `<state>/runtime` 与 `<state>/dbus`
+- 新回归脚本 `scripts/dde-isolation.sh`（21 项）：自动隔离启动 → `:99` 窗口归属新 pid、`:0` 窗口集合不变；强制人机会话环境 → fail-loud 并关闭泄漏窗口；stop 清理；恢复运行
+- 文档：README 已知限制补充「会话耦合应用」与泄漏校验说明
+
+### 已知边界
+
+- `:0` 的窗口集合对比是启发式：verifyMs 内恰有别人新开的窗口会误报；窗口晚于 verifyMs 出现则可能漏报（`verify.note` 提示未观察到窗口）
+- DDE 隔离开启后，该实例不在会话共享的 AT-SPI 总线上 → `vdesk_tree/find/click_text` 看不到它，要走 OCR/像素路径
+- `dde-file-manager -e '{"action":"cleantrash"}'` 这类事件 CLI 在隔离总线上会被自动激活的 daemon 接走，不会到窗口实例；测 DDE 文件管理器要用 UI 操作（vdesk_act/OCR）
 
 ## [0.2.0] — 2027-01-01
 

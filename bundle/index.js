@@ -61,7 +61,16 @@ vdesk_launch automatically get an isolated --user-data-dir under the vdesk state
 pass --user-data-dir yourself it is respected. Never point them at the human's own profile
 (~/.config/microsoft-edge, ~/.local/share/pwa-dsh, ...): the existing instance on DISPLAY :0
 takes over the launch and the window opens on the human's screen. To clean up browsers on the
-virtual display use vdesk_stop or the specific pid, never pkill by browser name.`
+virtual display use vdesk_stop or the specific pid, never pkill by browser name.
+
+Session-coupled apps (DDE single-instance programs such as dde-file-manager route through the
+user's session D-Bus, not DISPLAY) leak their window to :0 unless they get a private session bus:
+vdesk_launch does that automatically for dde-file-manager (and rewrites it to
+/usr/libexec/dde-file-manager, bypassing the /usr/bin wrapper) or when isolateSession:true is
+passed. After any launch the CLI verifies the window lands on :99 and returns an error
+("window escaped to human display :0") if a new :0 window appeared instead; do not ignore that
+error — retry with isolateSession:true (or pick a different program). vdesk_status reports the
+private session bus (sessionBus) when it is running.`
 
 const textOutput = {
   schema: { type: 'string' },
@@ -135,13 +144,16 @@ export function apply(ctx) {
 
   register({
     name: 'vdesk_launch',
-    description: 'Launch a GUI program on the virtual display (argv array; no shell). Returns its PID. Chromium-based browsers automatically get an isolated --user-data-dir unless argv already sets one. env passes extra environment variables.',
+    description: 'Launch a GUI program on the virtual display (argv array; no shell). Returns JSON with pid, argv, display, profile, isolated?, verify. Chromium-based browsers get an isolated --user-data-dir unless argv already sets one; dde-file-manager automatically gets a private session D-Bus + XDG_RUNTIME_DIR and is rewritten to /usr/libexec/dde-file-manager. After spawn it verifies the window lands on :99 and fails loud (exit 1, "window escaped to human display") if a new :0 window appeared instead.',
     parameters: {
       type: 'object',
       properties: {
         argv: { type: 'array', items: { type: 'string' }, description: 'Program and arguments, e.g. ["xterm"] or ["/usr/bin/gedit", "file.txt"]' },
         cwd: { type: 'string', description: 'Working directory for the program' },
         env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Extra environment variables for the program (e.g. {"GDK_SCALE":"2"})' },
+        isolateSession: { type: 'boolean', description: 'Give the program a private session D-Bus and XDG_RUNTIME_DIR (needed for DDE/single-instance apps that route through the session bus). Auto-enabled for dde-file-manager.' },
+        verify: { type: 'boolean', description: 'After spawn, watch for the window on :99 and compare the :0 window set (default true). Set false for non-GUI programs you launch many times.' },
+        verifyMs: { type: 'number', description: 'How long to watch for the window before checking :0 for new windows (default 1500)' },
         waitMs: { type: 'number', description: 'Wait this many ms after spawn before returning (default 300)' },
       },
       required: ['argv'],
@@ -151,6 +163,9 @@ export function apply(ctx) {
       const argv = ['launch']
       if (args.cwd) argv.push('--cwd', args.cwd)
       for (const [k, v] of Object.entries(args.env || {})) argv.push('--env', `${k}=${String(v)}`)
+      if (args.isolateSession) argv.push('--isolate-session')
+      if (args.verify === false) argv.push('--no-verify')
+      if (args.verifyMs !== undefined) argv.push('--verify-ms', String(args.verifyMs))
       argv.push('--', ...args.argv.map(String))
       const r = await run(argv)
       const wait = Number.isFinite(args.waitMs) ? args.waitMs : 300

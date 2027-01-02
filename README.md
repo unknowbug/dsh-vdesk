@@ -25,7 +25,8 @@ dsh-vdesk/
 │   ├── selftest.sh          # 端到端自测（14 项）
 │   ├── regression.sh        # stop 安全性回归（11 项）
 │   ├── browser-isolation.sh # Chromium 浏览器隔离回归（10 项）
-│   └── features.sh          # 新能力回归（38 项：窗口坐标/wait/裁剪/diff/trace/DPI/paste/AT-SPI/OCR）
+│   ├── features.sh          # 新能力回归（38 项：窗口坐标/wait/裁剪/diff/trace/DPI/paste/AT-SPI/OCR）
+│   └── dde-isolation.sh     # DDE 会话耦合应用隔离回归（21 项：dde-file-manager 自动隔离/泄漏检测/stop 清理）
 ├── CHANGELOG.md             # 变更记录
 ├── LICENSE                  # MITNC-1.1
 └── README.md
@@ -41,6 +42,8 @@ dsh-vdesk/
 | `/tmp/dsh-vdesk/shots/*.png` | 默认截图输出 |
 | `/tmp/dsh-vdesk/trace/<stamp>/` | `vdesk_act` 的 before/after.png + steps.json（默认开启，`trace:false` 关闭） |
 | `/tmp/dsh-vdesk/browser-profiles/<display>/<browser>/` | Chromium 系浏览器自动注入的独立 profile |
+| `/tmp/dsh-vdesk/dbus/session.sock` | 专用 session D-Bus（`vdesk start` 起，`vdesk stop` 清） |
+| `/tmp/dsh-vdesk/runtime/` | 给 `:99` 应用用的专用 `XDG_RUNTIME_DIR`（0700） |
 | `~/.dsh/profiles/web/package.json` | `dependencies["dsh-vdesk"] = "link:<repo>/bundle"`，`dsh.profile.bundles` 追加 `dsh-vdesk` |
 | `~/.dsh/profiles/web/node_modules/dsh-vdesk` | 指向 `bundle/` 的软链（apply.sh 建立） |
 
@@ -96,9 +99,9 @@ bash scripts/uninstall.sh ~/.dsh/profiles/web
 | 工具 | 参数 | 返回 / 说明 |
 |---|---|---|
 | `vdesk_start` | `size?: "1920x1080"`、`dpi?: number`、`vnc?: bool` | 启 Xvfb+openbox（幂等）；冷启动用 `Xvfb -dpi`，已存活用 `xrandr --dpi` 在线改；`vnc` 同时起只读 VNC。返回 `vdesk ready: …` |
-| `vdesk_status` | — | JSON：display、alive、size、dpi、xftDpi、scale（dpi/96）、xvfb/openbox pid、vnc 地址、wine {prefix, logPixels} |
-| `vdesk_stop` | — | 杀该 display 的 Xvfb / openbox / x11vnc（以及连在 Xvfb 上的应用），清 state.json |
-| `vdesk_launch` | `argv: string[]`（必填）、`cwd?`、`env?: {K:V}`、`waitMs?`（默认 300） | `spawn` 到 `:99`，返回 `{pid, argv, display, profile}`；`env` 透传给子进程；Chromium 系浏览器未显式给 `--user-data-dir` 时自动注入独立 profile（见「已知限制」） |
+| `vdesk_status` | — | JSON：display、alive、size、dpi、xftDpi、scale（dpi/96）、xvfb/openbox pid、vnc 地址、wine {prefix, logPixels}、sessionBus {pid, address, runtimeDir} |
+| `vdesk_stop` | — | 杀该 display 的 Xvfb / openbox / x11vnc（以及连在 Xvfb 上的应用）与专用 session D-Bus，清 runtime 目录与 state.json |
+| `vdesk_launch` | `argv: string[]`（必填）、`cwd?`、`env?: {K:V}`、`isolateSession?`、`verify?`、`verifyMs?`、`waitMs?`（默认 300） | `spawn` 到 `:99`，返回 `{pid, argv, display, profile, isolated?, session?, verify}`；`env` 透传；Chromium 系浏览器自动注入独立 profile；`dde-file-manager` 自动改走 `/usr/libexec` + 专用 session bus + 专用 runtime；`isolateSession:true` 对任意单实例/会话耦合应用启用同一隔离。启动后校验窗口落点（见「已知限制」） |
 | `vdesk_windows` | — | JSON 数组：`{id, desktop, pid, x, y, w, h, title, overrideRedirect}`；x,y,w,h 是客户区（`xwininfo` 的 Absolute upper-left），不是窗口边框 |
 | `vdesk_screenshot` | `windowId?`、`window?`、`crop?: [x,y,w,h]`、`out?` | root 全屏截图后按窗口/裁剪区域裁剪（弹层/菜单也能入画）；返回 JSON `{path, x, y, w, h, dpi, scale, window}`，模型随后 `read_image` path |
 | `vdesk_act` | `steps: Step[]`（必填）、`window?`、`coord?: "root"\|"window"\|"logical"`、`trace?: bool` | 逐条执行 `xdotool`，返回每步 `{action, ok, at?, wait?, error?}`；默认保存 trace（before/after PNG + steps.json） |
@@ -144,6 +147,9 @@ node bin/vdesk.mjs status
 node bin/vdesk.mjs start 1920x1080 --dpi 120 --vnc
 node bin/vdesk.mjs launch -- xterm
 node bin/vdesk.mjs launch --env GDK_SCALE=2 -- gedit
+node bin/vdesk.mjs launch -- dde-file-manager ~/Downloads        # 自动：libexec + 专用 session bus/runtime + 泄漏校验
+node bin/vdesk.mjs launch --isolate-session -- some-single-instance-app
+node bin/vdesk.mjs launch --no-verify -- sh -c 'echo hi'         # 非 GUI 程序可以跳过落点校验
 node bin/vdesk.mjs windows
 node bin/vdesk.mjs shot [--window <sel>] [--crop x,y,w,h] [--out /path/shot.png] [--json]
 node bin/vdesk.mjs act '[{"action":"click","x":300,"y":250},{"action":"type","text":"echo hi"},{"action":"key","keys":"Return"}]'
@@ -168,7 +174,7 @@ node bin/vdesk.mjs stop
 | `VDESK_DISPLAY` | `:99` | 虚拟 display 号（改这里需重新 `start`；插件侧无需改） |
 | `VDESK_VNC_PORT` | `5999` | VNC 端口（仅监听 127.0.0.1） |
 | `VDESK_STATE_DIR` | `/tmp/dsh-vdesk` | 状态文件、截图与浏览器 profile 目录 |
-| `VDESK_HUMAN_DISPLAY` | `:0` | 仅 `vdesk view` 使用——它要在人类桌面开预览窗 |
+| `VDESK_HUMAN_DISPLAY` | `:0` | `vdesk view` 开预览窗的 display；`vdesk_launch` 的泄漏校验用它做 `:0` 窗口快照对比 |
 | `VDESK_CLI` | — | 插件查找 CLI 的覆盖路径；未设置时按 `bundle/index.js` 相对位置解析 |
 
 ## 测试
@@ -178,9 +184,10 @@ bash scripts/selftest.sh            # 14 项：失败路径 → start → launch
 bash scripts/regression.sh          # 11 项：stop 不误杀无关进程；会 stop → start --vnc 一次
 bash scripts/browser-isolation.sh   # 10 项：Chromium 默认独立 profile / 回收无窗口实例 / stop 不波及主窗口浏览器（无浏览器时跳过）
 bash scripts/features.sh            # 38 项：窗口坐标/wait/裁剪/diff/trace/DPI/paste/AT-SPI/OCR（缺 zenity/tesseract/jq 时自动跳过对应节）
+bash scripts/dde-isolation.sh       # 21 项：DDE 会话耦合应用隔离 / 泄漏检测 fail-loud / stop 清 session bus（无 dde-file-manager 时跳过）
 ```
 
-依赖：`xterm`、ImageMagick（`convert`）、`wmctrl`、`xdotool`、`xrandr`、`xwininfo`、`xdpyinfo`、`python3`（`regression.sh` 的诱饵进程）、`xclip`（paste）、`python3-dbus` + `libatspi`（tree/find/click-text）、`tesseract` + `chi_sim`（ocr，可选）；`browser-isolation.sh` 需要本机有 Chromium 系浏览器，`features.sh` 的 AT-SPI 节需要 `zenity`，没有则跳过。
+依赖：`xterm`、ImageMagick（`convert`）、`wmctrl`、`xdotool`、`xrandr`、`xwininfo`、`xdpyinfo`、`python3`（`regression.sh` 的诱饵进程）、`xclip`（paste）、`dbus-daemon`（session 隔离，DDE 应用需要）、`python3-dbus` + `libatspi`（tree/find/click-text）、`tesseract` + `chi_sim`（ocr，可选）；`browser-isolation.sh` 需要本机有 Chromium 系浏览器，`features.sh` 的 AT-SPI 节需要 `zenity`，`dde-isolation.sh` 需要 `dde-file-manager`，没有则跳过。
 
 ## 已知限制
 
@@ -201,6 +208,8 @@ bash scripts/features.sh            # 38 项：窗口坐标/wait/裁剪/diff/tra
 * **`vdesk stop` 按进程身份清理**：按 `argv[0]` basename（Xvfb/x11vnc/openbox）+ argv/environ 里 display 精确相等来匹配，不按命令行子串。
 * **Chromium 系浏览器默认注入独立 profile**：`vdesk_launch` 识别 `microsoft-edge` / `msedge` / `google-chrome*` / `chromium*` / `brave*` / `vivaldi*` / `opera*` / `yandex-browser*`，未显式给 `--user-data-dir` 时自动注入 `<VDESK_STATE_DIR>/browser-profiles/<display>/<browser>`；显式给了就尊重用户。原因：Chromium 的 SingletonLock 会把同 profile 的新启动转发给已有实例——那个实例若在 `:0`，窗口就开在人类屏幕上。规则：**永远不要给 `vdesk_launch` 传人类正在用的 profile**（例如 `~/.local/share/pwa-dsh` 或 `~/.config/microsoft-edge`）。
 * **无窗口浏览器实例会被回收**：`windowclose` 后 Chromium 进程可能继续无窗口存活，同 profile 再启动会被原实例接管、永远等不到窗口；CLI 在启动前发现同 profile 实例在本 display 无窗口时会先结束它再启动。有窗口的实例则正常复用（新标签开在已有窗口里）。
+* **会话耦合应用（DDE 单实例）会绕过 `DISPLAY` 把窗口开到 `:0`**：`dde-file-manager` 等按 session D-Bus 名称判断已有实例的应用，不看 `DISPLAY`；共享人类会话总线时，启动会转发到 `:0` 的实例，窗口弹在人类桌面。`vdesk start` 会给本 display 起一条专用 `dbus-daemon`（`/tmp/dsh-vdesk/dbus/session.sock`，state 里记 `sessionBus*`）；`vdesk_launch` 对 `dde-file-manager` 自动改为 `/usr/libexec/dde-file-manager`（绕开 `/usr/bin` 包装脚本的 dbus-send 转发与 `file-manager.sh` 回退）+ 专用 session bus + 专用 `XDG_RUNTIME_DIR`；其他会话耦合应用用 `isolateSession:true`（`--isolate-session`）。**不要把人类正在用的 `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR` 通过 `env` 传给 `vdesk_launch`**——那会把窗口又送回 `:0`。
+* **启动后的泄漏校验（默认开启）**：`vdesk_launch` 在 `verifyMs`（默认 1500ms）内观察 `:99` 是否出现属于本次启动进程树（`_NET_WM_PID` 沿 ppid 链归属）的窗口，并对比 `:0` 前后窗口 id 集合。若 `:99` 无窗口而 `:0` 有新窗口 → 输出 `verify.escaped=true` 并在 stderr 写 `vdesk error: window escaped to human display :0 ...`，退出码 1（fail-loud，并提示用 `isolateSession` 重试）。何时会漏报/误报：窗口晚于 `verifyMs` 才出现会漏（`verify.note` 会说明「未观察到窗口」）；`:0` 上恰好有别人新开的窗口会误报。非 GUI 程序建议 `verify:false`。
 
 ## 许可证
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-vdesk",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Isolated virtual X desktop (Xvfb :99) for AI GUI work — vdesk_* tools so DSH never touches the human's desktop.",
   "type": "module",

@@ -80,6 +80,35 @@ function isVncProc(p) {
 }
 function isOpenboxProc(p) { return procName(p) === 'openbox' && p.environ.split('\0').includes(`DISPLAY=${DISPLAY}`) }
 
+// —— 专用 session D-Bus（DDE 单实例/会话耦合应用）——
+// dde-file-manager 这类应用按 session D-Bus 名称（不看 DISPLAY）判断“已有实例”，共享人类会话总线时
+// 会把窗口转发到 :0 的已有实例上。给它一条只属于本虚拟桌面的 session bus + runtime 目录。
+const SESSION_DBUS_DIR = path.join(STATE_DIR, 'dbus')
+const SESSION_BUS_SOCKET = path.join(SESSION_DBUS_DIR, 'session.sock')
+const SESSION_RUNTIME_DIR = path.join(STATE_DIR, 'runtime')
+
+function isSessionBusProc(p) { return procName(p) === 'dbus-daemon' && p.argv.some(a => a.includes(SESSION_BUS_SOCKET)) }
+
+async function ensureSessionBus() {
+  const st = loadState()
+  const alive = st.sessionBusPid ? findProcesses(isSessionBusProc).includes(st.sessionBusPid) : false
+  if (alive && st.sessionBusAddress) {
+    if (!fs.existsSync(SESSION_RUNTIME_DIR)) { fs.mkdirSync(SESSION_RUNTIME_DIR, { recursive: true }); try { fs.chmodSync(SESSION_RUNTIME_DIR, 0o700) } catch {} }
+    return { address: st.sessionBusAddress, pid: st.sessionBusPid, runtimeDir: SESSION_RUNTIME_DIR }
+  }
+  fs.mkdirSync(SESSION_DBUS_DIR, { recursive: true }); try { fs.chmodSync(SESSION_DBUS_DIR, 0o700) } catch {}
+  fs.mkdirSync(SESSION_RUNTIME_DIR, { recursive: true }); try { fs.chmodSync(SESSION_RUNTIME_DIR, 0o700) } catch {}
+  try { fs.rmSync(SESSION_BUS_SOCKET, { force: true }) } catch {}
+  const r = await xrun('dbus-daemon', ['--session', `--address=unix:path=${SESSION_BUS_SOCKET}`, '--fork', '--print-address=1', '--print-pid=1'], { timeout: 8000 })
+  if (!r.ok) throw new Error('dbus-daemon failed: ' + (r.stderr || r.stdout))
+  const lines = r.stdout.trim().split('\n').map(s => s.trim()).filter(Boolean)
+  const address = lines.find(l => /^(unix|tcp|nonce-tcp):/.test(l)) || lines[0]
+  const pid = Number(lines.find(l => /^\d+$/.test(l)))
+  if (!address || !pid) throw new Error('dbus-daemon output unexpected: ' + r.stdout)
+  const s2 = loadState(); s2.sessionBusAddress = address; s2.sessionBusPid = pid; s2.sessionRuntimeDir = SESSION_RUNTIME_DIR; saveState(s2)
+  return { address, pid, runtimeDir: SESSION_RUNTIME_DIR }
+}
+
 async function currentSize() {
   const r = await xrun('xrandr', ['--current'], { timeout: 4000 })
   if (!r.ok) return null
@@ -535,9 +564,12 @@ async function cmdStart(args) {
   st.dpi = dpi ? (dpi.x === dpi.y ? dpi.x : [dpi.x, dpi.y]) : null
   st.openboxPid = await ensureOpenbox()
   saveState(st)
+  let session = null
+  try { session = await ensureSessionBus() } catch (e) { console.log('vdesk note: session bus not started: ' + (e.message || e)) }
+  st = loadState() // ensureSessionBus 会写 state；重读以免覆盖
   if (args.includes('--vnc')) st.vncPid = await startPreview()
   saveState(st)
-  console.log(`vdesk ready: display ${DISPLAY} ${st.width}x${st.height} dpi ${st.dpi ?? 'unknown'} (xvfb pid ${st.xvfbPid ?? 'external'}, openbox ${st.openboxPid})`)
+  console.log(`vdesk ready: display ${DISPLAY} ${st.width}x${st.height} dpi ${st.dpi ?? 'unknown'} (xvfb pid ${st.xvfbPid ?? 'external'}, openbox ${st.openboxPid}${session ? `, session bus pid ${session.pid}` : ''})`)
 }
 
 async function cmdStatus() {
@@ -547,7 +579,7 @@ async function cmdStatus() {
     display: DISPLAY, alive,
     size: st.width && st.height ? `${st.width}x${st.height}` : null,
     dpi: null, xftDpi: null, scale: null,
-    xvfb: null, openbox: null, vnc: null, wine: null,
+    xvfb: null, openbox: null, vnc: null, wine: null, sessionBus: null,
   }
   if (alive) {
     const cur = await currentSize()
@@ -564,6 +596,9 @@ async function cmdStatus() {
   const vp = await vncPid(); if (vp) info.vnc = `127.0.0.1:${VNC_PORT}`
   const winePrefix = process.env.WINEPREFIX || path.join(process.env.HOME || '', '.wine')
   if (fs.existsSync(path.join(winePrefix, 'user.reg'))) info.wine = { prefix: winePrefix, logPixels: readWineLogPixels() }
+  if (st.sessionBusPid && findProcesses(isSessionBusProc).includes(st.sessionBusPid)) {
+    info.sessionBus = { pid: st.sessionBusPid, address: st.sessionBusAddress, runtimeDir: SESSION_RUNTIME_DIR }
+  }
   console.log(JSON.stringify(info, null, 2))
 }
 
@@ -576,9 +611,16 @@ async function cmdStop() {
   for (const p of procList()) {
     if (isXvfbProc(p) || isVncProc(p) || isOpenboxProc(p)) { try { process.kill(p.pid, 'SIGKILL') } catch {} }
   }
+  // 专用 session D-Bus：按 socket 路径识别（不会碰到人类或系统总线）。
+  const busTargets = findProcesses(isSessionBusProc)
+  for (const pid of busTargets) { try { process.kill(pid, 'SIGTERM') } catch {} }
+  await sleep(200)
+  for (const p of procList()) { if (isSessionBusProc(p)) { try { process.kill(p.pid, 'SIGKILL') } catch {} } }
   await sleep(100)
+  try { fs.rmSync(SESSION_RUNTIME_DIR, { recursive: true, force: true }) } catch {}
+  try { fs.rmSync(SESSION_DBUS_DIR, { recursive: true, force: true }) } catch {}
   try { fs.rmSync(STATE_FILE, { force: true }) } catch {}
-  console.log(`vdesk stopped (${targets.length} process${targets.length === 1 ? '' : 'es'})`)
+  console.log(`vdesk stopped (${targets.length} display process${targets.length === 1 ? '' : 'es'}, ${busTargets.length} session bus)`)
 }
 
 // ───────────────────────── 命令：launch ─────────────────────────
@@ -635,19 +677,51 @@ async function recycleWindowlessInstance(profile) {
   for (const p of users) { try { process.kill(p.pid, 'SIGKILL') } catch {} }
 }
 
+function parentPidOf(pid) {
+  try {
+    const s = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const i = s.lastIndexOf(')')
+    const f = s.slice(i + 2).split(' ')
+    return Number(f[1]) || 0
+  } catch { return 0 }
+}
+
+// 窗口的 _NET_WM_PID 可能是被启动进程的子孙（例如 shell → app），按 /proc 的 ppid 链判断归属。
+function pidInTree(pid, root) {
+  let p = Number(pid), n = 0
+  while (p && p > 1 && n++ < 40) {
+    if (p === root) return true
+    p = parentPidOf(p)
+  }
+  return false
+}
+
+// 人类桌面窗口快照：只读，用 VDESK_HUMAN_DISPLAY（默认 :0），用来发现「窗口逃逸到 :0」。
+async function listHumanWindows(humanDisplay) {
+  const r = await xrun('wmctrl', ['-lp'], { timeout: 4000, env: { DISPLAY: humanDisplay } })
+  if (!r.ok) return null
+  const out = []
+  for (const line of r.stdout.split('\n')) {
+    const s = line.trim(); if (!s) continue
+    const m = s.match(/^(0x[0-9a-fA-F]+)\s+(-?\d+)\s+(\d+)\s+(\S+)\s*(.*)$/)
+    if (m) out.push({ id: m[1], desktop: Number(m[2]), pid: Number(m[3]), title: m[5] || '' })
+  }
+  return out
+}
+
 async function cmdLaunch(args) {
   const sep = args.indexOf('--')
   const optPart = sep >= 0 ? args.slice(0, sep) : []
   const argv = args.slice(sep >= 0 ? sep + 1 : 0)
-  if (argv.length === 0) throw new Error('usage: vdesk launch [--cwd DIR] [--env K=V]... -- <program> [args...]')
+  if (argv.length === 0) throw new Error('usage: vdesk launch [--cwd DIR] [--env K=V]... [--isolate-session] [--no-verify] [--verify-ms N] -- <program> [args...]')
   const cwdIdx = optPart.indexOf('--cwd')
   const cwd = cwdIdx >= 0 ? optPart[cwdIdx + 1] : undefined
-  const env = {}
+  const userEnv = {}
   for (let i = 0; i < optPart.length; i++) {
     if (optPart[i] === '--env' && optPart[i + 1]) {
       const kv = optPart[i + 1]
       const eq = kv.indexOf('=')
-      if (eq > 0) env[kv.slice(0, eq)] = kv.slice(eq + 1)
+      if (eq > 0) userEnv[kv.slice(0, eq)] = kv.slice(eq + 1)
     }
   }
   // Chromium 系浏览器默认注入按 display+浏览器 隔离的 user-data-dir；显式给了就尊重用户的。
@@ -660,7 +734,31 @@ async function cmdLaunch(args) {
     await recycleWindowlessInstance(injectedProfile)
     outArgv.push(`--user-data-dir=${injectedProfile}`)
   }
-  const child = spawn(outArgv[0], outArgv.slice(1), { detached: true, stdio: 'ignore', env: envWithDisplay(env), cwd })
+  // —— dde-file-manager：/usr/bin 是包装脚本（dbus-send 到共享 session bus → :0 已有实例开窗；
+  // 失败还会回退 file-manager.sh = 共享会话）。自动改为 libexec 真二进制 + 专用 session bus + 专用 runtime。
+  let isolate = hasFlag(optPart, '--isolate-session')
+  if (path.basename(argv[0]).toLowerCase() === 'dde-file-manager') {
+    isolate = true
+    if (outArgv[0] !== '/usr/libexec/dde-file-manager' && fs.existsSync('/usr/libexec/dde-file-manager')) outArgv[0] = '/usr/libexec/dde-file-manager'
+  }
+
+  const childEnv = { ...process.env, DISPLAY }
+  let session = null
+  if (isolate) {
+    session = await ensureSessionBus()
+    childEnv.DBUS_SESSION_BUS_ADDRESS = session.address
+    childEnv.XDG_RUNTIME_DIR = session.runtimeDir
+  }
+  Object.assign(childEnv, userEnv)
+  childEnv.DISPLAY = DISPLAY // vdesk 的工具永远只指向虚拟 display（env 覆盖不能改 DISPLAY）
+
+  const verify = !hasFlag(optPart, '--no-verify')
+  const verifyMs = num(flagValue(optPart, '--verify-ms'), 1500)
+  const humanDisplay = process.env.VDESK_HUMAN_DISPLAY || ':0'
+  let humanBefore = null
+  if (verify) humanBefore = await listHumanWindows(humanDisplay)
+
+  const child = spawn(outArgv[0], outArgv.slice(1), { detached: true, stdio: 'ignore', env: childEnv, cwd })
   // spawn 的失败是异步事件（ENOENT/EACCES）：必须等它，否则会以未处理 error 事件崩掉，
   // 还会先打印一行没有 pid 的 JSON。
   await new Promise((resolve, reject) => {
@@ -668,7 +766,44 @@ async function cmdLaunch(args) {
     child.once('spawn', resolve)
   })
   child.unref()
-  console.log(JSON.stringify({ pid: child.pid, argv: outArgv, display: DISPLAY, profile: injectedProfile, env: Object.keys(env).length ? env : undefined }))
+
+  const result = { pid: child.pid, argv: outArgv, display: DISPLAY, profile: injectedProfile }
+  if (isolate) { result.isolated = true; result.session = session }
+  if (Object.keys(userEnv).length) result.env = userEnv
+
+  let leaked = false
+  if (verify) {
+    // 看 :99 是否出现属于本次启动进程树的窗口；同时对比 :0 前后的窗口 id 集合（只看新增 id）。
+    // 不能只按 pid 判断逃逸：被转发到 :0 已有实例的窗口 pid 是那个旧实例的，不是我们的子进程。
+    const deadline = Date.now() + verifyMs
+    let onVirtual = null
+    while (Date.now() < deadline) {
+      let vw = []
+      try { vw = await wmctrlWindows() } catch {}
+      const hit = vw.find(w => pidInTree(w.pid, child.pid))
+      if (hit) { onVirtual = hit; break }
+      await sleep(120)
+    }
+    const humanAfter = await listHumanWindows(humanDisplay)
+    let newHuman = []
+    if (humanAfter && humanBefore) {
+      const beforeIds = new Set(humanBefore.map(w => String(w.id).toLowerCase()))
+      newHuman = humanAfter.filter(w => !beforeIds.has(String(w.id).toLowerCase()))
+    }
+    result.verify = {
+      windowOnVirtual: onVirtual ? onVirtual.id : null,
+      escaped: !onVirtual && newHuman.length > 0,
+      newHumanWindows: newHuman.slice(0, 8),
+    }
+    if (!onVirtual && newHuman.length === 0) result.verify.note = 'no window observed within verifyMs (app may still be starting or has no window)'
+    leaked = result.verify.escaped
+  }
+
+  console.log(JSON.stringify(result))
+  if (leaked) {
+    console.error(`vdesk error: window escaped to human display ${humanDisplay}: launched pid ${child.pid} has no window on ${DISPLAY} but new ${humanDisplay} window(s) appeared (${result.verify.newHumanWindows.map(w => `${w.id} pid ${w.pid}`).join(', ')}); likely a single-instance app routed through the shared session D-Bus — retry with isolateSession (--isolate-session)`)
+    process.exitCode = 1
+  }
 }
 
 async function cmdWindows() {
@@ -1076,7 +1211,7 @@ function usage() {
   vdesk start [WxH] [--dpi N] [--vnc]      start Xvfb + openbox (idempotent)
   vdesk status                   JSON status (size, dpi, xftDpi, scale, wine LogPixels)
   vdesk stop                     stop Xvfb/openbox/x11vnc
-  vdesk launch [--cwd DIR] [--env K=V]... -- <argv...>   launch a GUI app
+  vdesk launch [--cwd DIR] [--env K=V]... [--isolate-session] [--no-verify] [--verify-ms N] -- <argv...>   launch a GUI app (private session bus for DDE single-instance apps)
   vdesk windows                  list windows (JSON: id/pid/title/x/y/w/h/overrideRedirect)
   vdesk shot [--window sel] [--crop x,y,w,h] [--out file] [--json]    screenshot -> path or JSON meta
   vdesk act [--trace|--no-trace] '<json steps or {steps,window,coord,trace}>'
