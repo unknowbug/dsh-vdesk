@@ -7,6 +7,7 @@
 #   C. vdesk stop → 专用 dbus-daemon 被清、runtime 目录被清
 # 没有 dde-file-manager 的机器自动跳过。
 set -uo pipefail
+export VDESK_BACKEND=x11  # X11-specific regression; force x11 even on a Wayland host
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLI="$PROJECT_DIR/bin/vdesk.mjs"
 VD="${VDESK_DISPLAY:-:99}"
@@ -73,7 +74,9 @@ echo "== B. 泄漏检测 fail-loud（强制人机会话环境）"
 HUMAN_DBUS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
 HUMAN_XDG="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 B0=$(human_ids)
-OUT2=$(node "$CLI" launch --env "DBUS_SESSION_BUS_ADDRESS=$HUMAN_DBUS" --env "XDG_RUNTIME_DIR=$HUMAN_XDG" -- dde-file-manager "$HOME/Downloads" 2>/tmp/vdesk-dde-leak-$$.err); rc2=$?
+# 用一个新建的空目录当参数：若 :0 上已有该实例，转发会为新目录新开一个窗口（同路径已开窗口时只会 raise 旧窗，测不出泄漏）
+LEAK_DIR=$(mktemp -d /tmp/vdesk-dde-leak-probe.XXXXXX) || true
+OUT2=$(node "$CLI" launch --env "DBUS_SESSION_BUS_ADDRESS=$HUMAN_DBUS" --env "XDG_RUNTIME_DIR=$HUMAN_XDG" -- dde-file-manager "$LEAK_DIR" 2>/tmp/vdesk-dde-leak-$$.err); rc2=$?
 echo "  rc=$rc2: $(echo "$OUT2" | head -c 300)"
 LEAK_ERR=$(cat /tmp/vdesk-dde-leak-$$.err 2>/dev/null)
 if [ $rc2 -ne 0 ] && echo "$OUT2" | jq -e '.verify.escaped == true' >/dev/null 2>&1; then
@@ -99,6 +102,7 @@ elif [ $rc2 -eq 0 ]; then
 else
   bad "unexpected shared-session result: rc=$rc2 out=$(echo "$OUT2" | head -c 300) err=$LEAK_ERR"
 fi
+[ -n "${LEAK_DIR:-}" ] && rmdir "$LEAK_DIR" 2>/dev/null || true
 
 echo "== C. 清理与 vdesk stop"
 for p in $ISOLATED_PIDS; do kill "$p" 2>/dev/null || true; done

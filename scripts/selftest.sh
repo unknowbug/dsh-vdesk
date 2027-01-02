@@ -2,6 +2,7 @@
 # dsh-vdesk selftest — launch-failure path → start → launch xterm → windows → shot → act → verify → cleanup → (optionally) stop.
 # Usage: selftest.sh [--stop]
 set -uo pipefail
+export VDESK_BACKEND=x11  # X11-specific regression; force x11 even on a Wayland host
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLI="$PROJECT_DIR/bin/vdesk.mjs"
 VD="${VDESK_DISPLAY:-:99}"

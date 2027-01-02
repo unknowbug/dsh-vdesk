@@ -1,8 +1,8 @@
 {
   "name": "dsh-vdesk",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
-  "description": "Isolated virtual X desktop (Xvfb :99) for AI GUI work — vdesk_* tools so DSH never touches the human's desktop.",
+  "description": "Isolated virtual desktop for AI GUI work — Xvfb :99 on X11, headless Sway on Wayland; vdesk_* tools so DSH never touches the human's desktop.",
   "type": "module",
   "main": "index.js",
   "files": [
@@ -10,7 +10,7 @@
     "cordis.patch.yml"
   ],
   "engines": {
-    "dsh": ">=0.3.0 <0.6.0"
+    "dsh": ">=0.3.0-rc.4 <0.6.0"
   },
   "dsh": {
     "bundle": {

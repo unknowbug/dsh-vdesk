@@ -5,8 +5,8 @@ Talks to the AT-SPI accessibility bus through python3-dbus (dbus-python), so it 
 need the GI Atspi typelib. Role names come from libatspi's atspi_role_get_name() via ctypes.
 
 Commands:
-  tree     --rect x,y,w,h [--title T]... [--titles-from-wmctrl] [--max-depth D]
-           [--max-nodes N] [--text T] [--role R] [--limit N] [--actions]
+  tree     --rect x,y,w,h [--title T]... [--titles-from-wmctrl] [--rect-relative]
+           [--max-depth D] [--max-nodes N] [--text T] [--role R] [--limit N] [--actions]
   find     same as tree but returns matches under the "matches" key
   doaction --bus B --path P --index I   (perform an AT-SPI action, e.g. click/press)
 
@@ -15,6 +15,7 @@ Output is always a single JSON object on stdout.
 import argparse
 import ctypes
 import json
+import os
 import subprocess
 import sys
 
@@ -47,9 +48,13 @@ def role_name(role):
 
 
 def connect():
-    sess = dbus.SessionBus()
-    a11y = sess.get_object("org.a11y.Bus", "/org/a11y/bus")
-    addr = str(a11y.GetAddress(dbus_interface="org.a11y.Bus"))
+    # Prefer an explicit accessibility-bus address (used by the private Wayland session);
+    # otherwise ask the session bus for the org.a11y.Bus address.
+    addr = os.environ.get("AT_SPI_BUS_ADDRESS")
+    if not addr:
+        sess = dbus.SessionBus()
+        a11y = sess.get_object("org.a11y.Bus", "/org/a11y/bus")
+        addr = str(a11y.GetAddress(dbus_interface="org.a11y.Bus"))
     return dbus.bus.BusConnection(addr)
 
 
@@ -98,7 +103,7 @@ def actions_of(obj, timeout=2):
         return []
 
 
-def walk(bus, rect, titles, max_depth, max_nodes, text, role, limit, with_actions):
+def walk(bus, rect, titles, max_depth, max_nodes, text, role, limit, with_actions, rect_relative=False):
     root = bus.get_object("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")
     apps = root.GetChildren(dbus_interface="org.a11y.atspi.Accessible", timeout=3)
     nodes = []
@@ -135,7 +140,7 @@ def walk(bus, rect, titles, max_depth, max_nodes, text, role, limit, with_action
             if ok:
                 # Some toolkits (e.g. zenity/GTK) report window-relative extents starting at
                 # 0,0 while the window itself sits at rect's origin: offset the subtree.
-                offset = [0, 0] if intersect(kext, rect) else [rect[0], rect[1]]
+                offset = [rect[0], rect[1]] if rect_relative else ([0, 0] if intersect(kext, rect) else [rect[0], rect[1]])
                 pre.append((k, offset))
         if not pre:
             continue
@@ -199,6 +204,7 @@ def main():
     ap.add_argument("--rect")
     ap.add_argument("--title", action="append", default=[])
     ap.add_argument("--titles-from-wmctrl", action="store_true")
+    ap.add_argument("--rect-relative", action="store_true")
     ap.add_argument("--max-depth", type=int, default=6)
     ap.add_argument("--max-nodes", type=int, default=400)
     ap.add_argument("--text")
@@ -241,7 +247,7 @@ def main():
 
     try:
         nodes, visited, truncated, limit_reached = walk(
-            bus, rect, titles, args.max_depth, args.max_nodes, args.text, args.role, args.limit, args.actions
+            bus, rect, titles, args.max_depth, args.max_nodes, args.text, args.role, args.limit, args.actions, args.rect_relative
         )
     except Exception as e:
         print(json.dumps({"ok": False, "error": "walk failed: %s" % e}))

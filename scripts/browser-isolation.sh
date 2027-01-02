@@ -5,6 +5,7 @@
 #  - windowclose 后同 profile 重启：会回收无窗口残留实例并重新出窗口
 # Usage: browser-isolation.sh
 set -uo pipefail
+export VDESK_BACKEND=x11  # X11-specific regression; force x11 even on a Wayland host
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLI="$PROJECT_DIR/bin/vdesk.mjs"
 VD="${VDESK_DISPLAY:-:99}"
